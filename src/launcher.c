@@ -46,7 +46,7 @@ struct launcher_state {
 	GPtrArray		*app_mons;
 	GFileMonitor		*cfg_mon;
 	int			sel_idx;
-	bool			grid_nav;
+	bool			preedit_active;
 	guint			sig_usr1;
 	guint			sig_usr2;
 	guint			sig_term;
@@ -327,6 +327,7 @@ static void dismiss_launcher(struct launcher_state *st)
 {
 	if (!st->win)
 		return;
+	st->preedit_active = false;
 	if (st->daemon_mode)
 		gtk_widget_set_visible(st->win, FALSE);
 	else
@@ -475,13 +476,13 @@ static void launch_selected_app(struct launcher_state *st)
 static void filter_apps(struct launcher_state *st, const char *query)
 {
 	char *q = g_utf8_strdown(query ? query : "", -1);
+	GtkAdjustment *vadj;
 	guint i;
 	int visible = 0;
 	char buf[128];
 
 	clear_selected_style(st);
 	st->sel_idx = -1;
-	st->grid_nav = false;
 	if (st->vis_items)
 		g_ptr_array_set_size(st->vis_items, 0);
 
@@ -502,6 +503,12 @@ static void filter_apps(struct launcher_state *st, const char *query)
 		++visible;
 	}
 	g_free(q);
+	if (st->scr) {
+		vadj = gtk_scrolled_window_get_vadjustment(
+			GTK_SCROLLED_WINDOW(st->scr));
+		if (vadj)
+			gtk_adjustment_set_value(vadj, 0.0);
+	}
 	if (visible > 0)
 		set_selected_idx(st, 0, false);
 	snprintf(buf, sizeof(buf),
@@ -524,6 +531,41 @@ static void on_search_activate(GtkEntry *ed, gpointer data)
 	launch_selected_app((struct launcher_state *)data);
 }
 
+static void on_preedit_changed(GtkText *text, const char *preedit,
+			       gpointer data)
+{
+	struct launcher_state *st = data;
+
+	(void)text;
+	st->preedit_active = preedit && preedit[0] != '\0';
+}
+
+static bool is_modifier_keyval(guint kv)
+{
+	return kv == GDK_KEY_Shift_L || kv == GDK_KEY_Shift_R ||
+	       kv == GDK_KEY_Control_L || kv == GDK_KEY_Control_R ||
+	       kv == GDK_KEY_Alt_L || kv == GDK_KEY_Alt_R ||
+	       kv == GDK_KEY_Super_L || kv == GDK_KEY_Super_R ||
+	       kv == GDK_KEY_Meta_L || kv == GDK_KEY_Meta_R ||
+	       kv == GDK_KEY_Caps_Lock || kv == GDK_KEY_Num_Lock;
+}
+
+static bool entry_has_focus(struct launcher_state *st)
+{
+	GtkEditable *del;
+	GtkWidget *foc;
+
+	if (!st->win || !st->entry)
+		return false;
+	foc = gtk_window_get_focus(GTK_WINDOW(st->win));
+	if (!foc)
+		return false;
+	if (foc == st->entry)
+		return true;
+	del = gtk_editable_get_delegate(GTK_EDITABLE(st->entry));
+	return del && foc == GTK_WIDGET(del);
+}
+
 static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
 			       guint keycode, GdkModifierType state,
 			       gpointer data)
@@ -532,52 +574,70 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
 	const char *txt = st->entry ?
 			  gtk_editable_get_text(GTK_EDITABLE(st->entry)) : "";
 	bool empty_q = !txt || txt[0] == '\0';
+	bool has_mod = (state & (GDK_CONTROL_MASK | GDK_ALT_MASK |
+				 GDK_SUPER_MASK | GDK_SHIFT_MASK)) != 0;
 	int n = st->vis_items ? (int)st->vis_items->len : 0;
 
 	(void)ctrl;
 	(void)keycode;
-	(void)state;
+	/* 输入法预编辑活跃时完整放行给 IME（如 fcitx5 选词/上屏） */
+	if (st->preedit_active)
+		return FALSE;
+
 	if (keyval == GDK_KEY_Escape) {
 		dismiss_launcher(st);
 		return TRUE;
 	}
 	if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
-	    (!st->entry || !gtk_widget_has_focus(st->entry))) {
+	    !has_mod) {
 		launch_selected_app(st);
 		return TRUE;
 	}
-	if (keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) {
-		st->grid_nav = true;
-		move_selection(st, LAUNCH_COLS);
+	if (keyval == GDK_KEY_ISO_Left_Tab) {
+		if (n > 0) {
+			int cur = st->sel_idx >= 0 ? st->sel_idx : 0;
+
+			set_selected_idx(st, (cur - 1 + n) % n, true);
+		}
 		return TRUE;
 	}
-	if (keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up) {
-		st->grid_nav = true;
-		move_selection(st, -LAUNCH_COLS);
+	if (keyval == GDK_KEY_Tab && !has_mod) {
+		if (n > 0) {
+			int cur = st->sel_idx >= 0 ? st->sel_idx : 0;
+
+			set_selected_idx(st, (cur + 1) % n, true);
+		}
 		return TRUE;
 	}
-	if ((keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right) &&
-	    (empty_q || st->grid_nav)) {
-		st->grid_nav = true;
-		move_selection(st, 1);
-		return TRUE;
+	/* 未按修饰键时，方向键在全列表与搜索结果下均直接移动网格选中项 */
+	if (!has_mod) {
+		if (keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) {
+			move_selection(st, n > LAUNCH_COLS ? LAUNCH_COLS : 1);
+			return TRUE;
+		}
+		if (keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up) {
+			move_selection(st, n > LAUNCH_COLS ? -LAUNCH_COLS : -1);
+			return TRUE;
+		}
+		if (keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right) {
+			move_selection(st, 1);
+			return TRUE;
+		}
+		if (keyval == GDK_KEY_Left || keyval == GDK_KEY_KP_Left) {
+			move_selection(st, -1);
+			return TRUE;
+		}
+		if (keyval == GDK_KEY_Home && empty_q && n > 0) {
+			set_selected_idx(st, 0, true);
+			return TRUE;
+		}
+		if (keyval == GDK_KEY_End && empty_q && n > 0) {
+			set_selected_idx(st, n - 1, true);
+			return TRUE;
+		}
 	}
-	if ((keyval == GDK_KEY_Left || keyval == GDK_KEY_KP_Left) &&
-	    (empty_q || st->grid_nav)) {
-		st->grid_nav = true;
-		move_selection(st, -1);
-		return TRUE;
-	}
-	if (keyval == GDK_KEY_Home && (empty_q || st->grid_nav) && n > 0) {
-		set_selected_idx(st, 0, true);
-		return TRUE;
-	}
-	if (keyval == GDK_KEY_End && (empty_q || st->grid_nav) && n > 0) {
-		set_selected_idx(st, n - 1, true);
-		return TRUE;
-	}
-	if (st->entry && !gtk_widget_has_focus(st->entry))
-		gtk_widget_grab_focus(st->entry);
+	if (st->entry && !is_modifier_keyval(keyval) && !entry_has_focus(st))
+		gtk_entry_grab_focus_without_selecting(GTK_ENTRY(st->entry));
 	return FALSE;
 }
 
@@ -632,6 +692,7 @@ static void append_app_tile(struct launcher_state *st, GAppInfo *info,
 	btn = gtk_button_new();
 	gtk_button_set_child(GTK_BUTTON(btn), vbox);
 	gtk_widget_add_css_class(btn, "ms-app-tile");
+	gtk_widget_set_focusable(btn, FALSE);
 	gtk_widget_set_valign(btn, GTK_ALIGN_START);
 	gtk_widget_set_vexpand(btn, FALSE);
 	gtk_widget_set_cursor_from_name(btn, "pointer");
@@ -641,6 +702,7 @@ static void append_app_tile(struct launcher_state *st, GAppInfo *info,
 
 	child = gtk_widget_get_parent(btn);
 	if (child) {
+		gtk_widget_set_focusable(child, FALSE);
 		gtk_widget_set_valign(child, GTK_ALIGN_START);
 		gtk_widget_set_vexpand(child, FALSE);
 	}
@@ -704,7 +766,7 @@ static void repopulate_apps(struct launcher_state *st)
 		st->icon_idle_id = 0;
 	}
 	st->sel_idx = -1;
-	st->grid_nav = false;
+	st->preedit_active = false;
 	if (st->vis_items)
 		g_ptr_array_set_size(st->vis_items, 0);
 	while ((child = gtk_widget_get_first_child(st->flow)) != NULL)
@@ -746,9 +808,10 @@ static void present_launcher(struct launcher_state *st)
 			GTK_WINDOW(st->win),
 			GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
 	}
+	st->preedit_active = false;
 	gtk_widget_set_visible(st->win, TRUE);
 	gtk_window_present(GTK_WINDOW(st->win));
-	gtk_widget_grab_focus(st->entry);
+	gtk_entry_grab_focus_without_selecting(GTK_ENTRY(st->entry));
 }
 
 static gboolean on_bg_refresh_timer(gpointer data)
@@ -974,8 +1037,17 @@ static void build_launcher_window(GtkApplication *app,
 			 G_CALLBACK(on_search_changed), st);
 	g_signal_connect(st->entry, "activate",
 			 G_CALLBACK(on_search_activate), st);
+	{
+		GtkEditable *del =
+			gtk_editable_get_delegate(GTK_EDITABLE(st->entry));
+
+		if (del)
+			g_signal_connect(del, "preedit-changed",
+					 G_CALLBACK(on_preedit_changed), st);
+	}
 
 	gtk_button_set_child(GTK_BUTTON(close_btn), make_micon("close", 13));
+	gtk_widget_set_focusable(close_btn, FALSE);
 	gtk_widget_add_css_class(close_btn, "ms-win-btn");
 	gtk_widget_add_css_class(close_btn, "ms-win-close");
 	gtk_widget_set_cursor_from_name(close_btn, "pointer");
