@@ -1,0 +1,15 @@
+# Build outputs & compiled binaries
+/build/
+/material-shell
+*.o
+*.d
+*.a
+*.so
+
+# Editor & OS temporary files
+*.swp
+*.swo
+*~
+.DS_Store
+compile_commands.json
+.cache/

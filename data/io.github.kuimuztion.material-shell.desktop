@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Material Shell
+GenericName=Waybar & Niri Material 3 Settings
+Comment=Configure Android 17 / Material 3 Expressive Waybar & Niri theme
+Exec=material-shell
+Icon=io.github.kuimuztion.material-shell
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;GTK;
+Keywords=waybar;niri;material;android;theme;wallpaper;
+StartupNotify=true

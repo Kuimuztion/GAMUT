@@ -1,0 +1,514 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Copyright (C) 2026 Kuimuztion */
+#include <glib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "app.h"
+#include "calendar.h"
+#include "config.h"
+#include "dock.h"
+#include "i18n.h"
+#include "icon_watch.h"
+#include "icons.h"
+#include "launcher.h"
+#include "niri_ws.h"
+#include "palette.h"
+#include "render.h"
+#include "screenshot.h"
+#include "shell_daemon.h"
+#include "sys_ctrl.h"
+
+struct cli_opts {
+	bool		cli_only;
+	bool		show_help;
+	bool		sync_plasma;
+	bool		toggle_theme;
+	bool		do_apply;
+	bool		do_launch;
+	bool		do_stop;
+	bool		do_deploy;
+	bool		do_desktop_wall;
+	bool		do_calendar;
+	bool		do_launcher;
+	bool		do_launcher_daemon;
+	bool		do_dock;
+	bool		do_shell_daemon;
+	bool		do_auto_icons;
+	bool		do_apply_icons;
+	bool		do_icon_daemon;
+	bool		do_niri_ws;
+	bool		do_gamma_daemon;
+	bool		do_shot_screen;
+	bool		do_shot_region;
+	bool		shot_cursor;
+	bool		shot_no_copy;
+	bool		shot_no_toast;
+	bool		print_palette;
+	bool		layout_changed;
+	const char	*wallpaper;
+	const char	*mode;
+	const char	*style;
+	const char	*page;
+	const char	*icon_src;
+	const char	*icon_dst;
+};
+
+static void print_usage(void)
+{
+	printf("用法: material-shell [选项]\n\n"
+	       "无动作选项直接运行将打开 Material Shell GTK4 设置中心。\n\n"
+	       "选项:\n"
+	       "  -h, --help                显示本帮助信息\n"
+	       "  --page <页名>             直接打开指定页 (icons/layout等)\n"
+	       "  --launcher                切换弹出 Material 3 应用启动器\n"
+	       "  --launcher-daemon         常驻预热应用启动器（毫秒级弹出）\n"
+	       "  --dock                    启动桌面底部真实运行窗口任务栏\n"
+	       "  --shell-daemon            单进程常驻壳层 (Dock/日历/启动器)\n"
+	       "  --calendar                切换弹出大号 Material 3 日历\n"
+	       "  --wallpaper <路径>        从壁纸采样 Material 3 配色\n"
+	       "  --apply-wallpaper         同步将当前壁纸设为桌面壁纸\n"
+	       "  --sync-plasma             同步当前 Plasma 壁纸并配色\n"
+	       "  --mode <dark|light|auto>  设置深色 / 浅色 / 自动明暗\n"
+	       "  --toggle-theme            在深色与浅色模式间切换\n"
+	       "  --style <islands|fullbar> 切换胶囊岛 / 磨砂通栏形态\n"
+	       "  --process-icon <源文件>   按三分支规则智能圆形化图标\n"
+	       "  --out <目标PNG>           指定 --process-icon 输出路径\n"
+	       "  --auto-icons              动态皮肤扫描并全量圆形化核验\n"
+	       "  --apply-icons             生成合规圆形图标并应用到菜单\n"
+	       "  --icon-daemon             常驻 30 秒巡检 + 新应用抢占守护\n"
+	       "  --niri-ws-daemon          Niri 工作区自动紧缩守护进程\n"
+	       "  --gamma-daemon            Wayland 护眼色温与色彩 Gamma 守护\n"
+	       "  --screenshot-screen       静默全屏截屏（不打断悬停浮层）\n"
+	       "  --screenshot-region       冻结框选截屏（松开左键自动保存）\n"
+	       "  --with-cursor             截屏时包含鼠标指针\n"
+	       "  --no-copy                 截屏后不写入剪贴板\n"
+	       "  --no-toast                截屏后不显示提示气泡\n"
+	       "  --apply                   保存、生成并热重载顶栏与任务栏\n"
+	       "  --launch-bar              生成配置并启动顶栏与底部任务栏\n"
+	       "  --stop-bar                停止托管的顶栏与底部任务栏\n"
+	       "  --deploy                  部署至 ~/.config/waybar & niri\n"
+	       "  --print-palette           打印当前 Material 3 色板\n");
+}
+
+static int parse_args(int argc, char **argv, struct cli_opts *o)
+{
+	int i;
+
+	memset(o, 0, sizeof(*o));
+	for (i = 1; i < argc; ++i) {
+		const char *a = argv[i];
+
+		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+			o->show_help = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--page") == 0 && i + 1 < argc) {
+			o->page = argv[++i];
+		} else if (strcmp(a, "--launcher") == 0) {
+			o->do_launcher = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--launcher-daemon") == 0) {
+			o->do_launcher_daemon = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--dock") == 0) {
+			o->do_dock = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--shell-daemon") == 0) {
+			o->do_shell_daemon = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--calendar") == 0) {
+			o->do_calendar = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--auto-icons") == 0) {
+			o->do_auto_icons = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--apply-icons") == 0) {
+			o->do_auto_icons = true;
+			o->do_apply_icons = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--icon-daemon") == 0) {
+			o->do_icon_daemon = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--niri-ws-daemon") == 0) {
+			o->do_niri_ws = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--gamma-daemon") == 0) {
+			o->do_gamma_daemon = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--screenshot-screen") == 0) {
+			o->do_shot_screen = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--screenshot-region") == 0) {
+			o->do_shot_region = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--with-cursor") == 0) {
+			o->shot_cursor = true;
+		} else if (strcmp(a, "--no-copy") == 0) {
+			o->shot_no_copy = true;
+		} else if (strcmp(a, "--no-toast") == 0) {
+			o->shot_no_toast = true;
+		} else if (strcmp(a, "--wallpaper") == 0 && i + 1 < argc) {
+			o->wallpaper = argv[++i];
+		} else if (strcmp(a, "--apply-wallpaper") == 0) {
+			o->do_desktop_wall = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--sync-plasma") == 0) {
+			o->sync_plasma = true;
+		} else if (strcmp(a, "--mode") == 0 && i + 1 < argc) {
+			o->mode = argv[++i];
+		} else if (strcmp(a, "--toggle-theme") == 0) {
+			o->toggle_theme = true;
+		} else if (strcmp(a, "--style") == 0 && i + 1 < argc) {
+			o->style = argv[++i];
+			o->layout_changed = true;
+		} else if (strcmp(a, "--process-icon") == 0 && i + 1 < argc) {
+			o->icon_src = argv[++i];
+			o->cli_only = true;
+		} else if (strcmp(a, "--out") == 0 && i + 1 < argc) {
+			o->icon_dst = argv[++i];
+		} else if (strcmp(a, "--apply") == 0) {
+			o->do_apply = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--launch-bar") == 0) {
+			o->do_launch = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--stop-bar") == 0) {
+			o->do_stop = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--deploy") == 0) {
+			o->do_deploy = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--print-palette") == 0) {
+			o->print_palette = true;
+			o->cli_only = true;
+		} else {
+			fprintf(stderr, "material-shell: 未知参数 '%s'\n", a);
+			return 2;
+		}
+	}
+	return 0;
+}
+
+static void print_palette_summary(const struct ms_config *cfg,
+				  const struct ms_palette *p)
+{
+	char h1[16];
+	char h2[16];
+	char h3[16];
+	char hs[16];
+
+	ms_rgb_to_hex(p->primary, h1, sizeof(h1));
+	ms_rgb_to_hex(p->secondary_container, h2, sizeof(h2));
+	ms_rgb_to_hex(p->tertiary, h3, sizeof(h3));
+	ms_rgb_to_hex(p->surface_container, hs, sizeof(hs));
+
+	printf("mode=%s style=%s font=%s wall_luma=%.3f\n",
+	       p->dark ? "dark" : "light",
+	       cfg->bar_style == MS_BAR_FULLBAR ? "fullbar" : "islands",
+	       cfg->font_family, cfg->wall_luma);
+	printf("primary=%s secondary_container=%s tertiary=%s surface=%s\n",
+	       h1, h2, h3, hs);
+}
+
+static int run_process_icon(const struct cli_opts *o,
+			    const struct ms_config *cfg,
+			    const struct ms_palette *pal)
+{
+	struct ms_icon_analysis info;
+	struct ms_rgb plate;
+	char default_out[MS_PATH_MAX];
+	char hex[16];
+	const char *dst = o->icon_dst;
+	int ret;
+
+	ret = ms_icon_analyze(o->icon_src, &info);
+	if (ret != 0) {
+		fprintf(stderr, "material-shell: 分析图标失败 (%d)\n", ret);
+		return 1;
+	}
+	if (!dst) {
+		char out_dir[MS_PATH_MAX];
+		char *joined;
+
+		if (ms_icon_output_dir(out_dir, sizeof(out_dir)) != 0)
+			return 1;
+		joined = g_build_filename(out_dir, "output_circle.png", NULL);
+		snprintf(default_out, sizeof(default_out), "%s", joined);
+		g_free(joined);
+		dst = default_out;
+	}
+
+	plate = ms_icon_pick_plate(&info, info.recommended, cfg, pal);
+	ms_rgb_to_hex(plate, hex, sizeof(hex));
+	ret = ms_icon_process(o->icon_src, dst, info.recommended, plate,
+			      cfg->icon_out_size);
+	if (ret != 0) {
+		fprintf(stderr, "material-shell: 转换图标失败 (%d)\n", ret);
+		return 1;
+	}
+	printf("shape=%s mode=%s plate=%s size=%dx%d out=%s\n",
+	       ms_icon_shape_label(info.shape),
+	       ms_icon_mode_label(info.recommended),
+	       hex, cfg->icon_out_size, cfg->icon_out_size, dst);
+	return 0;
+}
+
+static int apply_cli_mutations(const struct cli_opts *o, struct ms_config *cfg)
+{
+	char detected[MS_PATH_MAX];
+	const char *wp = o->wallpaper;
+
+	if (o->sync_plasma ||
+	    (!wp && cfg->wallpaper[0] == '\0' && !o->do_stop)) {
+		if (ms_detect_plasma_wallpaper(detected, sizeof(detected)) == 0)
+			wp = detected;
+	}
+
+	if (wp) {
+		struct ms_rgb seeds[MS_SEED_COUNT];
+		double luma = cfg->wall_luma;
+
+		if (ms_palette_sample_image(wp, seeds, &luma) != 0) {
+			fprintf(stderr, "material-shell: 壁纸读取失败: %s\n",
+				wp);
+			return 1;
+		}
+		snprintf(cfg->wallpaper, sizeof(cfg->wallpaper), "%s", wp);
+		memcpy(cfg->seeds, seeds, sizeof(seeds));
+		cfg->wall_luma = luma;
+	}
+
+	if (o->mode) {
+		if (strcmp(o->mode, "light") == 0)
+			cfg->theme_mode = MS_THEME_LIGHT;
+		else if (strcmp(o->mode, "auto") == 0)
+			cfg->theme_mode = MS_THEME_AUTO;
+		else if (strcmp(o->mode, "dark") == 0)
+			cfg->theme_mode = MS_THEME_DARK;
+		else {
+			fprintf(stderr, "material-shell: 无效模式 '%s'\n",
+				o->mode);
+			return 2;
+		}
+	}
+
+	if (o->toggle_theme) {
+		cfg->theme_mode = ms_config_effective_dark(cfg) ?
+				  MS_THEME_LIGHT : MS_THEME_DARK;
+	}
+
+	if (o->style) {
+		if (strcmp(o->style, "fullbar") == 0)
+			cfg->bar_style = MS_BAR_FULLBAR;
+		else if (strcmp(o->style, "islands") == 0)
+			cfg->bar_style = MS_BAR_ISLANDS;
+		else {
+			fprintf(stderr, "material-shell: 无效顶栏形态 '%s'\n",
+				o->style);
+			return 2;
+		}
+	}
+
+	ms_config_clamp(cfg);
+	return 0;
+}
+
+struct cli_icon_ctx {
+	struct ms_app_icon_list	*list;
+	const struct ms_config	*cfg;
+	const struct ms_palette	*pal;
+	gint			next_idx;
+	gint			ok_cnt;
+};
+
+static gpointer cli_icon_worker(gpointer data)
+{
+	struct cli_icon_ctx *ctx = data;
+
+	for (;;) {
+		size_t idx = (size_t)g_atomic_int_add(&ctx->next_idx, 1);
+
+		if (idx >= ctx->list->count)
+			break;
+		if (ms_icon_auto_process_entry(&ctx->list->items[idx],
+					       ctx->cfg, ctx->pal, false) == 0)
+			g_atomic_int_inc(&ctx->ok_cnt);
+	}
+	return NULL;
+}
+
+static int run_auto_icons(bool apply_desktop, const struct ms_config *cfg,
+			  const struct ms_palette *pal)
+{
+	struct ms_app_icon_list list;
+	struct ms_icon_theme_info tinfo;
+	struct cli_icon_ctx ctx;
+	GThread *ths[4];
+	int n_workers = 4;
+	int applied = 0;
+	int passed = 0;
+	int generated = 0;
+	size_t k;
+	int i;
+
+	ms_icon_list_init(&list);
+	if (ms_icon_scan_apps_ex(&list, &tinfo) != 0) {
+		fprintf(stderr, "material-shell: 扫描系统应用失败\n");
+		return 1;
+	}
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.list = &list;
+	ctx.cfg = cfg;
+	ctx.pal = pal;
+	if ((int)list.count < n_workers)
+		n_workers = (int)list.count;
+	for (i = 0; i < n_workers; ++i)
+		ths[i] = g_thread_new("ms-cli-icon", cli_icon_worker, &ctx);
+	for (i = 0; i < n_workers; ++i)
+		g_thread_join(ths[i]);
+
+	for (k = 0; k < list.count; ++k) {
+		if (list.items[k].check_state == MS_ICON_CHK_PASSED_SRC ||
+		    list.items[k].check_state == MS_ICON_CHK_PASSED_OUT)
+			++passed;
+		else if (list.items[k].check_state == MS_ICON_CHK_GENERATED)
+			++generated;
+	}
+	if (apply_desktop)
+		ms_icon_batch_apply_all(&list, &applied);
+	printf("theme=%s dirs=%d indexed=%d scanned=%zu passed=%d "
+	       "generated=%d applied=%d size=%dx%d\n",
+	       tinfo.theme_name, tinfo.theme_dir_count, tinfo.indexed_icons,
+	       list.count, passed, generated, applied,
+	       cfg->icon_out_size, cfg->icon_out_size);
+	ms_icon_list_destroy(&list);
+	return 0;
+}
+
+static int run_cli_actions(const struct cli_opts *o,
+			   const struct ms_config *cfg,
+			   const struct ms_palette *pal)
+{
+	int ret;
+
+	if (o->do_launcher)
+		return ms_launcher_toggle(cfg, pal);
+	if (o->do_launcher_daemon)
+		return ms_launcher_daemon_run(cfg, pal);
+	if (o->do_dock)
+		return ms_dock_run(cfg, pal);
+	if (o->do_shell_daemon)
+		return ms_shell_daemon_run(cfg, pal, o->do_apply_icons);
+	if (o->do_calendar)
+		return ms_calendar_toggle(cfg, pal);
+	if (o->do_icon_daemon)
+		return ms_icon_daemon_run(cfg, pal, o->do_apply_icons);
+	if (o->do_niri_ws)
+		return ms_niri_ws_daemon_run();
+	if (o->do_gamma_daemon)
+		return ms_sys_gamma_daemon_run();
+	if (o->do_auto_icons)
+		return run_auto_icons(o->do_apply_icons, cfg, pal);
+	if (o->icon_src)
+		return run_process_icon(o, cfg, pal);
+	if (o->do_stop)
+		return ms_bar_stop() == 0 ? 0 : 1;
+
+	if (o->do_apply || o->do_launch || o->do_deploy) {
+		ms_config_save(cfg);
+		ret = ms_render_apply(cfg, pal);
+		if (ret != 0) {
+			fprintf(stderr, "material-shell: 生成配置失败 (%d)\n",
+				ret);
+			return 1;
+		}
+	}
+
+	if (o->do_deploy || ((o->do_apply || o->do_launch) &&
+			     ms_is_niri_session())) {
+		ret = ms_render_deploy_user(cfg, pal);
+		if (ret != 0) {
+			fprintf(stderr, "material-shell: 部署配置失败 (%d)\n",
+				ret);
+			return 1;
+		}
+	}
+
+	if (o->do_desktop_wall && cfg->wallpaper[0] != '\0') {
+		ret = ms_wallpaper_apply_desktop(cfg->wallpaper);
+		if (ret != 0)
+			fprintf(stderr, "material-shell: 设置桌面壁纸失败"
+				" (%d)\n", ret);
+	}
+
+	if (o->do_launch) {
+		ret = ms_bar_launch();
+		if (ret != 0) {
+			fprintf(stderr, "material-shell: 启动顶栏失败 (%d)\n",
+				ret);
+			return 1;
+		}
+	} else if (o->do_apply || o->do_deploy) {
+		ms_bar_reload(o->layout_changed);
+	}
+
+	if (o->print_palette)
+		print_palette_summary(cfg, pal);
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	struct cli_opts opts;
+	struct ms_config cfg;
+	struct ms_palette pal;
+	char *gui_argv[2];
+	int ret;
+
+	ret = parse_args(argc, argv, &opts);
+	if (ret != 0)
+		return ret;
+	if (opts.show_help) {
+		print_usage();
+		return 0;
+	}
+	if (opts.do_launcher && ms_launcher_try_toggle_daemon())
+		return 0;
+	if (opts.do_calendar && ms_calendar_try_toggle_daemon())
+		return 0;
+
+	/*
+	 * 默认选用轻量化 Cairo GSK 渲染器：避免每个 GTK4 进程拉起数十 MB
+	 * Vulkan/LLVM/Gallium 管线与额外冷启耗时；用户显式指定 GSK_RENDERER
+	 * 时保留其设置，毛玻璃与窗口圆角阴影仍由 Niri 合成器硬件加速。
+	 */
+	g_setenv("GSK_RENDERER", "cairo", FALSE);
+
+	if (opts.do_shot_screen || opts.do_shot_region) {
+		struct ms_screenshot_opts sopts;
+
+		memset(&sopts, 0, sizeof(sopts));
+		sopts.out_path = opts.icon_dst;
+		sopts.overlay_cursor = opts.shot_cursor;
+		sopts.no_copy = opts.shot_no_copy;
+		sopts.no_toast = opts.shot_no_toast;
+		return opts.do_shot_region ?
+		       ms_screenshot_run_region(&sopts) :
+		       ms_screenshot_run_screen(&sopts);
+	}
+
+	ms_config_load(&cfg);
+	ms_i18n_set_lang(cfg.ui_lang);
+	ret = apply_cli_mutations(&opts, &cfg);
+	if (ret != 0)
+		return ret;
+
+	ms_palette_generate(&cfg, &pal);
+	if (opts.cli_only)
+		return run_cli_actions(&opts, &cfg, &pal);
+
+	gui_argv[0] = argv[0];
+	gui_argv[1] = NULL;
+	return ms_app_run(1, gui_argv, &cfg, opts.page);
+}

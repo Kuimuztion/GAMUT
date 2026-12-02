@@ -1,0 +1,669 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Copyright (C) 2026 Kuimuztion */
+#include <errno.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "palette.h"
+
+/* 参照 lumigtk 的壁纸采样超参数：64px 缩略图 + 12 个 30° 色相分箱 */
+#define MS_HUE_BINS	12
+#define MS_SAMPLE_SIZE	64
+#define MS_MIN_SAT	0.25
+#define MS_MIN_VAL	0.20
+#define MS_WCAG_MIN	4.5
+
+struct ms_hsl {
+	double	h;
+	double	s;
+	double	l;
+};
+
+struct ms_hue_bin {
+	double	r;
+	double	g;
+	double	b;
+	double	w;
+};
+
+static double clamp01(double v)
+{
+	if (v < 0.0)
+		return 0.0;
+	if (v > 1.0)
+		return 1.0;
+	return v;
+}
+
+static uint8_t to_u8(double v)
+{
+	int iv = (int)(clamp01(v) * 255.0 + 0.5);
+
+	return (uint8_t)iv;
+}
+
+static struct ms_rgb rgb_mix(struct ms_rgb base, struct ms_rgb tint, double t)
+{
+	struct ms_rgb out;
+	double k = clamp01(t);
+
+	out.r = to_u8((base.r * (1.0 - k) + tint.r * k) / 255.0);
+	out.g = to_u8((base.g * (1.0 - k) + tint.g * k) / 255.0);
+	out.b = to_u8((base.b * (1.0 - k) + tint.b * k) / 255.0);
+	return out;
+}
+
+static double linear_chan(uint8_t c)
+{
+	double s = c / 255.0;
+
+	if (s <= 0.04045)
+		return s / 12.92;
+	return pow((s + 0.055) / 1.055, 2.4);
+}
+
+static double relative_luma(struct ms_rgb c)
+{
+	return 0.2126 * linear_chan(c.r) + 0.7152 * linear_chan(c.g) +
+	       0.0722 * linear_chan(c.b);
+}
+
+double ms_rgb_contrast_ratio(struct ms_rgb a, struct ms_rgb b)
+{
+	double la = relative_luma(a);
+	double lb = relative_luma(b);
+	double hi = la > lb ? la : lb;
+	double lo = la < lb ? la : lb;
+
+	return (hi + 0.05) / (lo + 0.05);
+}
+
+int ms_rgb_to_hex(struct ms_rgb c, char *buf, size_t cap)
+{
+	if (!buf || cap < 8)
+		return -EINVAL;
+	snprintf(buf, cap, "#%02x%02x%02x", c.r, c.g, c.b);
+	return 0;
+}
+
+/* ---------- HSV / HSL 色彩空间转换 ---------- */
+
+static void rgb_to_hsv(double r, double g, double b,
+		       double *h, double *s, double *v)
+{
+	double mx = r > g ? r : g;
+	double mn = r < g ? r : g;
+	double d;
+
+	mx = mx > b ? mx : b;
+	mn = mn < b ? mn : b;
+	d = mx - mn;
+	*v = mx;
+	*s = mx > 0.0 ? d / mx : 0.0;
+	if (d <= 0.0) {
+		*h = 0.0;
+		return;
+	}
+	if (mx == r)
+		*h = 60.0 * ((g - b) / d);
+	else if (mx == g)
+		*h = 60.0 * ((b - r) / d + 2.0);
+	else
+		*h = 60.0 * ((r - g) / d + 4.0);
+	if (*h < 0.0)
+		*h += 360.0;
+}
+
+static struct ms_rgb hsv_to_rgb(double h, double s, double v)
+{
+	double sector;
+	int idx;
+	double f;
+	double p;
+	double q;
+	double t;
+	double r;
+	double g;
+	double b;
+	struct ms_rgb out;
+
+	while (h < 0.0)
+		h += 360.0;
+	while (h >= 360.0)
+		h -= 360.0;
+	sector = h / 60.0;
+	idx = (int)sector;
+	f = sector - idx;
+	p = v * (1.0 - s);
+	q = v * (1.0 - s * f);
+	t = v * (1.0 - s * (1.0 - f));
+
+	switch (idx) {
+	case 0:
+		r = v;
+		g = t;
+		b = p;
+		break;
+	case 1:
+		r = q;
+		g = v;
+		b = p;
+		break;
+	case 2:
+		r = p;
+		g = v;
+		b = t;
+		break;
+	case 3:
+		r = p;
+		g = q;
+		b = v;
+		break;
+	case 4:
+		r = t;
+		g = p;
+		b = v;
+		break;
+	default:
+		r = v;
+		g = p;
+		b = q;
+		break;
+	}
+	out.r = to_u8(r);
+	out.g = to_u8(g);
+	out.b = to_u8(b);
+	return out;
+}
+
+static struct ms_hsl rgb_to_hsl(struct ms_rgb c)
+{
+	double r = c.r / 255.0;
+	double g = c.g / 255.0;
+	double b = c.b / 255.0;
+	double mx = r > g ? r : g;
+	double mn = r < g ? r : g;
+	double d;
+	struct ms_hsl out;
+
+	mx = mx > b ? mx : b;
+	mn = mn < b ? mn : b;
+	d = mx - mn;
+	out.l = (mx + mn) * 0.5;
+	if (d <= 1e-6) {
+		out.h = 0.0;
+		out.s = 0.0;
+		return out;
+	}
+	out.s = out.l > 0.5 ? d / (2.0 - mx - mn) : d / (mx + mn);
+	if (mx == r)
+		out.h = 60.0 * ((g - b) / d + (g < b ? 6.0 : 0.0));
+	else if (mx == g)
+		out.h = 60.0 * ((b - r) / d + 2.0);
+	else
+		out.h = 60.0 * ((r - g) / d + 4.0);
+	return out;
+}
+
+static double hue_channel(double p, double q, double t)
+{
+	if (t < 0.0)
+		t += 1.0;
+	if (t > 1.0)
+		t -= 1.0;
+	if (t < 1.0 / 6.0)
+		return p + (q - p) * 6.0 * t;
+	if (t < 0.5)
+		return q;
+	if (t < 2.0 / 3.0)
+		return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+	return p;
+}
+
+static struct ms_rgb hsl_to_rgb(double h, double s, double l)
+{
+	struct ms_rgb out;
+	double q;
+	double p;
+	double hk;
+
+	s = clamp01(s);
+	l = clamp01(l);
+	if (s <= 1e-6) {
+		out.r = to_u8(l);
+		out.g = out.r;
+		out.b = out.r;
+		return out;
+	}
+	while (h < 0.0)
+		h += 360.0;
+	while (h >= 360.0)
+		h -= 360.0;
+	q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+	p = 2.0 * l - q;
+	hk = h / 360.0;
+
+	out.r = to_u8(hue_channel(p, q, hk + 1.0 / 3.0));
+	out.g = to_u8(hue_channel(p, q, hk));
+	out.b = to_u8(hue_channel(p, q, hk - 1.0 / 3.0));
+	return out;
+}
+
+/* ---------- 参照 lumigtk 的 12 分箱壁纸采样 ---------- */
+
+static int hue_bin(double h)
+{
+	int bin = (int)(h / 30.0);
+
+	if (bin < 0)
+		return 0;
+	return bin >= MS_HUE_BINS ? MS_HUE_BINS - 1 : bin;
+}
+
+static int bin_distance(int a, int b)
+{
+	int d = a > b ? a - b : b - a;
+
+	return d > MS_HUE_BINS / 2 ? MS_HUE_BINS - d : d;
+}
+
+static bool far_enough(int bin, const int *chosen, int n)
+{
+	int i;
+
+	for (i = 0; i < n; ++i) {
+		if (bin_distance(bin, chosen[i]) < 2)
+			return false;
+	}
+	return true;
+}
+
+static void sort_bins_by_weight(const struct ms_hue_bin acc[MS_HUE_BINS],
+				int order[MS_HUE_BINS])
+{
+	int i;
+	int j;
+
+	for (i = 0; i < MS_HUE_BINS; ++i)
+		order[i] = i;
+	for (i = 0; i < MS_HUE_BINS; ++i) {
+		for (j = i + 1; j < MS_HUE_BINS; ++j) {
+			if (acc[order[j]].w > acc[order[i]].w) {
+				int tmp = order[i];
+
+				order[i] = order[j];
+				order[j] = tmp;
+			}
+		}
+	}
+}
+
+/*
+ * pick_seeds - 从 12 个色相分箱选出最多 3 个主色并补齐三分色环
+ *
+ * 与 lumigtk/src/settings.c 的 pick_palette 一致：
+ * 1) 过滤权重低于总权重 3% 的噪声分箱；
+ * 2) 保证任意两主色相距 >= 2 个分箱（约 60°）；
+ * 3) 不足 3 色时以 +120° 旋转色环补齐；
+ * 4) 钳位饱和度 >= 0.55、明度在 [0.60, 0.95]，避免发灰或过暗。
+ */
+static bool pick_seeds(const struct ms_hue_bin acc[MS_HUE_BINS],
+		       struct ms_rgb out[MS_SEED_COUNT])
+{
+	int order[MS_HUE_BINS];
+	int chosen[MS_SEED_COUNT] = { 0 };
+	double hue[MS_SEED_COUNT];
+	double sat[MS_SEED_COUNT];
+	double val[MS_SEED_COUNT];
+	double total = 0.0;
+	int n = 0;
+	int i;
+
+	for (i = 0; i < MS_HUE_BINS; ++i)
+		total += acc[i].w;
+	if (total <= 0.0)
+		return false;
+
+	sort_bins_by_weight(acc, order);
+
+	for (i = 0; i < MS_HUE_BINS && n < MS_SEED_COUNT; ++i) {
+		int b = order[i];
+		double w = acc[b].w;
+
+		if (w < total * 0.03)
+			break;
+		if (n > 0 && !far_enough(b, chosen, n))
+			continue;
+		chosen[n] = b;
+		rgb_to_hsv(acc[b].r / w, acc[b].g / w, acc[b].b / w,
+			   &hue[n], &sat[n], &val[n]);
+		++n;
+	}
+	if (n == 0)
+		return false;
+
+	for (i = n; i < MS_SEED_COUNT; ++i) {
+		hue[i] = hue[0] + 120.0 * i;
+		if (hue[i] >= 360.0)
+			hue[i] -= 360.0;
+		sat[i] = sat[0];
+		val[i] = val[0];
+	}
+
+	for (i = 0; i < MS_SEED_COUNT; ++i) {
+		if (sat[i] < 0.55)
+			sat[i] = 0.55;
+		if (val[i] < 0.60)
+			val[i] = 0.60;
+		if (val[i] > 0.95)
+			val[i] = 0.95;
+		out[i] = hsv_to_rgb(hue[i], sat[i], val[i]);
+	}
+	return true;
+}
+
+static void accumulate_row(const guchar *row, int w, int nch,
+			   struct ms_hue_bin acc[MS_HUE_BINS],
+			   double *luma_sum)
+{
+	int x;
+
+	for (x = 0; x < w; ++x) {
+		const guchar *p = row + x * nch;
+		double r = p[0] / 255.0;
+		double g = p[1] / 255.0;
+		double b = p[2] / 255.0;
+		double h;
+		double s;
+		double v;
+		double wgt;
+		int k;
+
+		*luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+		rgb_to_hsv(r, g, b, &h, &s, &v);
+		if (s < MS_MIN_SAT || v < MS_MIN_VAL)
+			continue;
+		wgt = s * v;
+		k = hue_bin(h);
+		acc[k].r += r * wgt;
+		acc[k].g += g * wgt;
+		acc[k].b += b * wgt;
+		acc[k].w += wgt;
+	}
+}
+
+int ms_palette_sample_image(const char *path,
+			    struct ms_rgb seeds_out[MS_SEED_COUNT],
+			    double *luma_out)
+{
+	GdkPixbuf *pb;
+	struct ms_hue_bin acc[MS_HUE_BINS];
+	double luma_sum = 0.0;
+	const guchar *px;
+	int w;
+	int h;
+	int stride;
+	int nch;
+	int y;
+	int ret = 0;
+
+	if (!path || !seeds_out)
+		return -EINVAL;
+
+	pb = gdk_pixbuf_new_from_file_at_scale(path, MS_SAMPLE_SIZE,
+					       MS_SAMPLE_SIZE, TRUE, NULL);
+	if (!pb)
+		return -ENOENT;
+
+	memset(acc, 0, sizeof(acc));
+	w = gdk_pixbuf_get_width(pb);
+	h = gdk_pixbuf_get_height(pb);
+	stride = gdk_pixbuf_get_rowstride(pb);
+	nch = gdk_pixbuf_get_n_channels(pb);
+	px = gdk_pixbuf_get_pixels(pb);
+
+	if (w <= 0 || h <= 0 || nch < 3) {
+		ret = -ENODATA;
+		/* 图像尺寸或通道数无效，释放 pixbuf 后退出 */
+		goto out_unref;
+	}
+
+	for (y = 0; y < h; ++y)
+		accumulate_row(px + y * stride, w, nch, acc, &luma_sum);
+
+	if (luma_out)
+		*luma_out = clamp01(luma_sum / (double)(w * h));
+
+	if (!pick_seeds(acc, seeds_out))
+		ret = -ENODATA;
+
+out_unref:
+	/* 释放解码后的缩略图 pixbuf */
+	g_object_unref(pb);
+	return ret;
+}
+
+/* ---------- Material 3 Expressive Tonal 色板与 WCAG 对比度守护 ---------- */
+
+/*
+ * ensure_contrast - 调整前景亮度直至满足 WCAG AA 对比度（默认 >= 4.5）
+ *
+ * 在保持色相的前提下迭代拉远前景与背景的明度；若仍不足则回退纯白或纯黑，
+ * 保证任何极端壁纸（如亮黄/高饱和青）都不会出现文字难以辨认的问题。
+ */
+static struct ms_rgb ensure_contrast(struct ms_rgb bg, struct ms_rgb fg,
+				     double min_ratio)
+{
+	const struct ms_rgb pure_white = { 255, 255, 255 };
+	const struct ms_rgb pure_black = { 16, 18, 24 };
+	struct ms_hsl hsl;
+	bool lighten;
+	int step;
+
+	if (ms_rgb_contrast_ratio(fg, bg) >= min_ratio)
+		return fg;
+
+	hsl = rgb_to_hsl(fg);
+	lighten = relative_luma(bg) < 0.32;
+
+	for (step = 0; step < 24; ++step) {
+		hsl.l += lighten ? 0.04 : -0.04;
+		hsl.l = clamp01(hsl.l);
+		fg = hsl_to_rgb(hsl.h, hsl.s, hsl.l);
+		if (ms_rgb_contrast_ratio(fg, bg) >= min_ratio)
+			return fg;
+	}
+
+	return ms_rgb_contrast_ratio(pure_white, bg) >=
+	       ms_rgb_contrast_ratio(pure_black, bg) ?
+	       pure_white : pure_black;
+}
+
+static double scale_sat(double base_s, double mult, double boost,
+			double lo, double hi)
+{
+	double v = base_s * mult * boost;
+
+	if (v < lo)
+		return lo;
+	if (v > hi)
+		return hi;
+	return v;
+}
+
+static void fill_dark_accents(const struct ms_hsl seeds[MS_SEED_COUNT],
+			      double boost, struct ms_palette *p)
+{
+	p->primary = hsl_to_rgb(seeds[0].h,
+				scale_sat(seeds[0].s, 0.85, boost, 0.48, 0.92),
+				0.78);
+	p->on_primary = ensure_contrast(p->primary,
+					hsl_to_rgb(seeds[0].h, 0.65, 0.16),
+					MS_WCAG_MIN);
+	p->primary_container = hsl_to_rgb(seeds[0].h,
+					  scale_sat(seeds[0].s, 0.56, boost,
+						    0.30, 0.68), 0.28);
+	p->on_primary_container = ensure_contrast(
+		p->primary_container,
+		hsl_to_rgb(seeds[0].h, 0.72, 0.90), MS_WCAG_MIN);
+
+	p->secondary = hsl_to_rgb(seeds[1].h,
+				  scale_sat(seeds[1].s, 0.46, boost, 0.22,
+					    0.58), 0.76);
+	p->on_secondary = ensure_contrast(p->secondary,
+					  hsl_to_rgb(seeds[1].h, 0.45, 0.17),
+					  MS_WCAG_MIN);
+	p->secondary_container = hsl_to_rgb(seeds[1].h,
+					    scale_sat(seeds[1].s, 0.34, boost,
+						      0.16, 0.45), 0.25);
+	p->on_secondary_container = ensure_contrast(
+		p->secondary_container,
+		hsl_to_rgb(seeds[1].h, 0.55, 0.90), MS_WCAG_MIN);
+
+	p->tertiary = hsl_to_rgb(seeds[2].h,
+				 scale_sat(seeds[2].s, 0.80, boost, 0.46, 0.92),
+				 0.78);
+	p->on_tertiary = ensure_contrast(p->tertiary,
+					 hsl_to_rgb(seeds[2].h, 0.65, 0.16),
+					 MS_WCAG_MIN);
+	p->tertiary_container = hsl_to_rgb(seeds[2].h,
+					   scale_sat(seeds[2].s, 0.52, boost,
+						     0.28, 0.64), 0.28);
+	p->on_tertiary_container = ensure_contrast(
+		p->tertiary_container,
+		hsl_to_rgb(seeds[2].h, 0.76, 0.92), MS_WCAG_MIN);
+}
+
+static void fill_dark_surfaces(struct ms_rgb seed0, double tint,
+			       struct ms_palette *p)
+{
+	const struct ms_rgb s0 = { 16, 18, 24 };
+	const struct ms_rgb s1 = { 21, 24, 32 };
+	const struct ms_rgb s2 = { 27, 31, 42 };
+	const struct ms_rgb s3 = { 36, 41, 54 };
+	const struct ms_rgb s4 = { 46, 52, 68 };
+	const struct ms_rgb fg0 = { 236, 239, 246 };
+	const struct ms_rgb fg1 = { 186, 194, 210 };
+	const struct ms_rgb ol0 = { 140, 148, 168 };
+	const struct ms_rgb ol1 = { 68, 74, 92 };
+
+	p->surface = rgb_mix(s0, seed0, tint * 0.65);
+	p->surface_container_low = rgb_mix(s1, seed0, tint * 0.85);
+	p->surface_container = rgb_mix(s2, seed0, tint);
+	p->surface_container_high = rgb_mix(s3, seed0, tint * 1.18);
+	p->surface_container_highest = rgb_mix(s4, seed0, tint * 1.32);
+
+	p->on_surface = ensure_contrast(p->surface_container,
+					rgb_mix(fg0, p->primary, 0.06),
+					MS_WCAG_MIN);
+	p->on_surface_variant = ensure_contrast(p->surface_container,
+						rgb_mix(fg1, p->primary, 0.10),
+						MS_WCAG_MIN);
+	p->outline = rgb_mix(ol0, p->primary, 0.15);
+	p->outline_variant = rgb_mix(ol1, p->primary, 0.18);
+	p->glass_highlight = (struct ms_rgb){ 255, 255, 255 };
+
+	p->error = (struct ms_rgb){ 255, 180, 171 };
+	p->on_error = (struct ms_rgb){ 105, 0, 5 };
+	p->error_container = (struct ms_rgb){ 147, 0, 10 };
+	p->on_error_container = (struct ms_rgb){ 255, 218, 214 };
+}
+
+static void fill_light_accents(const struct ms_hsl seeds[MS_SEED_COUNT],
+			       double boost, struct ms_palette *p)
+{
+	const struct ms_rgb white = { 255, 255, 255 };
+
+	p->primary = hsl_to_rgb(seeds[0].h,
+				scale_sat(seeds[0].s, 0.78, boost, 0.44, 0.88),
+				0.38);
+	p->on_primary = ensure_contrast(p->primary, white, MS_WCAG_MIN);
+	p->primary_container = hsl_to_rgb(seeds[0].h,
+					  scale_sat(seeds[0].s, 0.78, boost,
+						    0.42, 0.88), 0.89);
+	p->on_primary_container = ensure_contrast(
+		p->primary_container,
+		hsl_to_rgb(seeds[0].h, 0.75, 0.16), MS_WCAG_MIN);
+
+	p->secondary = hsl_to_rgb(seeds[1].h,
+				  scale_sat(seeds[1].s, 0.45, boost, 0.24,
+					    0.54), 0.38);
+	p->on_secondary = ensure_contrast(p->secondary, white, MS_WCAG_MIN);
+	p->secondary_container = hsl_to_rgb(seeds[1].h,
+					    scale_sat(seeds[1].s, 0.48, boost,
+						      0.24, 0.58), 0.88);
+	p->on_secondary_container = ensure_contrast(
+		p->secondary_container,
+		hsl_to_rgb(seeds[1].h, 0.58, 0.16), MS_WCAG_MIN);
+
+	p->tertiary = hsl_to_rgb(seeds[2].h,
+				 scale_sat(seeds[2].s, 0.72, boost, 0.40, 0.82),
+				 0.38);
+	p->on_tertiary = ensure_contrast(p->tertiary, white, MS_WCAG_MIN);
+	p->tertiary_container = hsl_to_rgb(seeds[2].h,
+					   scale_sat(seeds[2].s, 0.76, boost,
+						     0.42, 0.88), 0.89);
+	p->on_tertiary_container = ensure_contrast(
+		p->tertiary_container,
+		hsl_to_rgb(seeds[2].h, 0.72, 0.16), MS_WCAG_MIN);
+}
+
+static void fill_light_surfaces(struct ms_rgb seed0, double tint,
+				struct ms_palette *p)
+{
+	const struct ms_rgb s0 = { 251, 252, 255 };
+	const struct ms_rgb s1 = { 244, 246, 252 };
+	const struct ms_rgb s2 = { 237, 240, 248 };
+	const struct ms_rgb s3 = { 228, 232, 243 };
+	const struct ms_rgb s4 = { 218, 223, 236 };
+	const struct ms_rgb fg0 = { 24, 27, 34 };
+	const struct ms_rgb fg1 = { 68, 74, 88 };
+	const struct ms_rgb ol0 = { 114, 120, 136 };
+	const struct ms_rgb ol1 = { 194, 199, 214 };
+
+	p->surface = rgb_mix(s0, seed0, tint * 0.45);
+	p->surface_container_low = rgb_mix(s1, seed0, tint * 0.65);
+	p->surface_container = rgb_mix(s2, seed0, tint * 0.85);
+	p->surface_container_high = rgb_mix(s3, seed0, tint * 1.05);
+	p->surface_container_highest = rgb_mix(s4, seed0, tint * 1.22);
+
+	p->on_surface = ensure_contrast(p->surface_container,
+					rgb_mix(fg0, seed0, 0.06),
+					MS_WCAG_MIN);
+	p->on_surface_variant = ensure_contrast(p->surface_container,
+						rgb_mix(fg1, seed0, 0.10),
+						MS_WCAG_MIN);
+	p->outline = rgb_mix(ol0, seed0, 0.12);
+	p->outline_variant = rgb_mix(ol1, seed0, 0.16);
+	p->glass_highlight = (struct ms_rgb){ 255, 255, 255 };
+
+	p->error = (struct ms_rgb){ 186, 26, 26 };
+	p->on_error = (struct ms_rgb){ 255, 255, 255 };
+	p->error_container = (struct ms_rgb){ 255, 218, 214 };
+	p->on_error_container = (struct ms_rgb){ 65, 0, 2 };
+}
+
+int ms_palette_generate(const struct ms_config *cfg, struct ms_palette *pal)
+{
+	struct ms_hsl hsl_seeds[MS_SEED_COUNT];
+	int i;
+
+	if (!cfg || !pal)
+		return -EINVAL;
+
+	memset(pal, 0, sizeof(*pal));
+	pal->dark = ms_config_effective_dark(cfg);
+	for (i = 0; i < MS_SEED_COUNT; ++i)
+		hsl_seeds[i] = rgb_to_hsl(cfg->seeds[i]);
+
+	if (pal->dark) {
+		fill_dark_accents(hsl_seeds, cfg->chroma_boost, pal);
+		fill_dark_surfaces(cfg->seeds[0], cfg->surface_tint, pal);
+	} else {
+		fill_light_accents(hsl_seeds, cfg->chroma_boost, pal);
+		fill_light_surfaces(cfg->seeds[0], cfg->surface_tint, pal);
+	}
+	return 0;
+}
