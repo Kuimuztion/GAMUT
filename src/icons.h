@@ -124,6 +124,7 @@ struct ms_icon_theme_info {
  * @compliant:      最终是否已通过「圆形底盘 + 目标尺寸」合规核验
  * @generated:      是否存在可用 480x480 圆形成品
  * @applied:        是否已写入 ~/.local/share/applications 生效
+ * @manual:         是否在设置中手动调整锁定（后台自动巡检不覆盖）
  */
 struct ms_app_icon_entry {
 	char				desktop_id[MS_ICON_ID_MAX];
@@ -140,6 +141,7 @@ struct ms_app_icon_entry {
 	bool				compliant;
 	bool				generated;
 	bool				applied;
+	bool				manual;
 };
 
 /*

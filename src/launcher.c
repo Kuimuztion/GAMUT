@@ -23,6 +23,7 @@
 #define LAUNCH_DAEMON_PID_FILE	"launcher-daemon.pid"
 #define LAUNCH_ICON_BATCH	12U
 #define LAUNCH_INITIAL_SYNC	16U
+#define LAUNCH_COLS		4
 
 struct app_item {
 	GAppInfo	*info;
@@ -41,8 +42,11 @@ struct launcher_state {
 	GtkWidget		*flow;
 	GtkWidget		*count_lbl;
 	GPtrArray		*items;
+	GPtrArray		*vis_items;
 	GPtrArray		*app_mons;
 	GFileMonitor		*cfg_mon;
+	int			sel_idx;
+	bool			grid_nav;
 	guint			sig_usr1;
 	guint			sig_usr2;
 	guint			sig_term;
@@ -350,12 +354,136 @@ static void on_close_clicked(GtkButton *btn, gpointer data)
 	dismiss_launcher((struct launcher_state *)data);
 }
 
+static void clear_selected_style(struct launcher_state *st)
+{
+	if (!st->vis_items || st->sel_idx < 0 ||
+	    (guint)st->sel_idx >= st->vis_items->len)
+		return;
+	{
+		struct app_item *it = g_ptr_array_index(st->vis_items,
+							(guint)st->sel_idx);
+
+		if (it && it->btn)
+			gtk_widget_remove_css_class(it->btn, "selected");
+	}
+}
+
+static void scroll_selected_into_view(struct launcher_state *st)
+{
+	struct app_item *it;
+	GtkWidget *parent;
+	GtkAdjustment *vadj;
+	graphene_rect_t r;
+	double cur;
+	double page;
+	double top;
+	double bot;
+
+	if (!st->vis_items || !st->scr || !st->flow || st->sel_idx < 0 ||
+	    (guint)st->sel_idx >= st->vis_items->len)
+		return;
+	it = g_ptr_array_index(st->vis_items, (guint)st->sel_idx);
+	parent = it && it->btn ? gtk_widget_get_parent(it->btn) : NULL;
+	if (!parent)
+		return;
+	if (!gtk_widget_compute_bounds(parent, st->flow, &r))
+		return;
+	vadj = gtk_scrolled_window_get_vadjustment(
+		GTK_SCROLLED_WINDOW(st->scr));
+	if (!vadj)
+		return;
+	cur = gtk_adjustment_get_value(vadj);
+	page = gtk_adjustment_get_page_size(vadj);
+	top = (double)r.origin.y;
+	bot = top + (double)r.size.height;
+	if (top - 8.0 < cur)
+		gtk_adjustment_set_value(vadj, top > 8.0 ? top - 8.0 : 0.0);
+	else if (page > 0.0 && bot + 8.0 > cur + page)
+		gtk_adjustment_set_value(vadj, bot + 8.0 - page);
+}
+
+static void set_selected_idx(struct launcher_state *st, int idx, bool scroll_to)
+{
+	int n;
+	struct app_item *it;
+
+	clear_selected_style(st);
+	n = st->vis_items ? (int)st->vis_items->len : 0;
+	if (n <= 0 || idx < 0) {
+		st->sel_idx = -1;
+		return;
+	}
+	if (idx >= n)
+		idx = n - 1;
+	st->sel_idx = idx;
+	it = g_ptr_array_index(st->vis_items, (guint)idx);
+	if (!it)
+		return;
+	if (!it->icon_loaded)
+		fill_item_icon(it, st->circle_dir);
+	if (it->btn)
+		gtk_widget_add_css_class(it->btn, "selected");
+	if (scroll_to)
+		scroll_selected_into_view(st);
+}
+
+static void move_selection(struct launcher_state *st, int delta)
+{
+	int n = st->vis_items ? (int)st->vis_items->len : 0;
+	int cur = st->sel_idx;
+	int next;
+
+	if (n <= 0)
+		return;
+	if (cur < 0) {
+		set_selected_idx(st, 0, true);
+		return;
+	}
+	if (delta == LAUNCH_COLS) {
+		if (cur + LAUNCH_COLS < n)
+			next = cur + LAUNCH_COLS;
+		else if ((cur / LAUNCH_COLS) < ((n - 1) / LAUNCH_COLS))
+			next = n - 1;
+		else
+			next = cur;
+	} else if (delta == -LAUNCH_COLS) {
+		next = cur >= LAUNCH_COLS ? cur - LAUNCH_COLS : cur;
+	} else {
+		next = cur + delta;
+		if (next < 0)
+			next = 0;
+		else if (next >= n)
+			next = n - 1;
+	}
+	if (next != cur)
+		set_selected_idx(st, next, true);
+}
+
+static void launch_selected_app(struct launcher_state *st)
+{
+	struct app_item *it;
+
+	if (!st->vis_items || st->vis_items->len == 0)
+		return;
+	if (st->sel_idx < 0 || (guint)st->sel_idx >= st->vis_items->len)
+		st->sel_idx = 0;
+	it = g_ptr_array_index(st->vis_items, (guint)st->sel_idx);
+	if (it)
+		launch_and_close(st, it->info);
+}
+
 static void filter_apps(struct launcher_state *st, const char *query)
 {
 	char *q = g_utf8_strdown(query ? query : "", -1);
 	guint i;
 	int visible = 0;
-	char buf[96];
+	char buf[128];
+
+	clear_selected_style(st);
+	st->sel_idx = -1;
+	st->grid_nav = false;
+	if (st->vis_items)
+		g_ptr_array_set_size(st->vis_items, 0);
 
 	g_strstrip(q);
 	for (i = 0; i < st->items->len; ++i) {
@@ -367,14 +495,19 @@ static void filter_apps(struct launcher_state *st, const char *query)
 			gtk_widget_set_visible(parent, show);
 		if (!show)
 			continue;
+		if (st->vis_items)
+			g_ptr_array_add(st->vis_items, it);
 		if (!it->icon_loaded && visible < (int)LAUNCH_INITIAL_SYNC)
 			fill_item_icon(it, st->circle_dir);
 		++visible;
 	}
 	g_free(q);
+	if (visible > 0)
+		set_selected_idx(st, 0, false);
 	snprintf(buf, sizeof(buf),
-		 MS_TR("共 %d 个可启动应用 · Enter 启动首项 · Esc 关闭",
-		       "%d apps · Enter to launch · Esc to close"), visible);
+		 MS_TR("共 %d 个应用 · 方向键选择 · Enter 启动 · Esc 关闭",
+		       "%d apps · Arrows to pick · Enter launch · Esc close"),
+		 visible);
 	gtk_label_set_text(GTK_LABEL(st->count_lbl), buf);
 }
 
@@ -387,19 +520,8 @@ static void on_search_changed(GtkEditable *ed, gpointer data)
 
 static void on_search_activate(GtkEntry *ed, gpointer data)
 {
-	struct launcher_state *st = data;
-	guint i;
-
 	(void)ed;
-	for (i = 0; i < st->items->len; ++i) {
-		struct app_item *it = g_ptr_array_index(st->items, i);
-		GtkWidget *parent = gtk_widget_get_parent(it->btn);
-
-		if (parent && gtk_widget_get_visible(parent)) {
-			launch_and_close(st, it->info);
-			return;
-		}
-	}
+	launch_selected_app((struct launcher_state *)data);
 }
 
 static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
@@ -407,6 +529,10 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
 			       gpointer data)
 {
 	struct launcher_state *st = data;
+	const char *txt = st->entry ?
+			  gtk_editable_get_text(GTK_EDITABLE(st->entry)) : "";
+	bool empty_q = !txt || txt[0] == '\0';
+	int n = st->vis_items ? (int)st->vis_items->len : 0;
 
 	(void)ctrl;
 	(void)keycode;
@@ -415,6 +541,43 @@ static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
 		dismiss_launcher(st);
 		return TRUE;
 	}
+	if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
+	    (!st->entry || !gtk_widget_has_focus(st->entry))) {
+		launch_selected_app(st);
+		return TRUE;
+	}
+	if (keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) {
+		st->grid_nav = true;
+		move_selection(st, LAUNCH_COLS);
+		return TRUE;
+	}
+	if (keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up) {
+		st->grid_nav = true;
+		move_selection(st, -LAUNCH_COLS);
+		return TRUE;
+	}
+	if ((keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right) &&
+	    (empty_q || st->grid_nav)) {
+		st->grid_nav = true;
+		move_selection(st, 1);
+		return TRUE;
+	}
+	if ((keyval == GDK_KEY_Left || keyval == GDK_KEY_KP_Left) &&
+	    (empty_q || st->grid_nav)) {
+		st->grid_nav = true;
+		move_selection(st, -1);
+		return TRUE;
+	}
+	if (keyval == GDK_KEY_Home && (empty_q || st->grid_nav) && n > 0) {
+		set_selected_idx(st, 0, true);
+		return TRUE;
+	}
+	if (keyval == GDK_KEY_End && (empty_q || st->grid_nav) && n > 0) {
+		set_selected_idx(st, n - 1, true);
+		return TRUE;
+	}
+	if (st->entry && !gtk_widget_has_focus(st->entry))
+		gtk_widget_grab_focus(st->entry);
 	return FALSE;
 }
 
@@ -540,6 +703,10 @@ static void repopulate_apps(struct launcher_state *st)
 		g_source_remove(st->icon_idle_id);
 		st->icon_idle_id = 0;
 	}
+	st->sel_idx = -1;
+	st->grid_nav = false;
+	if (st->vis_items)
+		g_ptr_array_set_size(st->vis_items, 0);
 	while ((child = gtk_widget_get_first_child(st->flow)) != NULL)
 		gtk_flow_box_remove(GTK_FLOW_BOX(st->flow), child);
 	g_ptr_array_set_size(st->items, 0);
@@ -733,6 +900,7 @@ static void cleanup_launcher_state(struct launcher_state *st)
 		g_object_unref(st->css);
 		st->css = NULL;
 	}
+	g_clear_pointer(&st->vis_items, g_ptr_array_unref);
 	g_clear_pointer(&st->items, g_ptr_array_unref);
 	if (!st->embedded)
 		remove_pid_file(st->daemon_mode ? LAUNCH_DAEMON_PID_FILE
@@ -783,6 +951,7 @@ static void build_launcher_window(GtkApplication *app,
 			GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
 	}
 
+	gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
 	g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), st);
 	gtk_widget_add_controller(st->win, key);
 	g_signal_connect(st->win, "destroy",
@@ -826,8 +995,10 @@ static void build_launcher_window(GtkApplication *app,
 					GTK_SELECTION_NONE);
 	gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(st->flow), 10);
 	gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(st->flow), 10);
-	gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(st->flow), 4);
-	gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(st->flow), 4);
+	gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(st->flow),
+					       LAUNCH_COLS);
+	gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(st->flow),
+					       LAUNCH_COLS);
 	gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(st->flow), TRUE);
 	/* 单行搜索结果置顶紧排，避免 FlowBox 纵向拉伸卡片高度 */
 	gtk_widget_set_valign(st->flow, GTK_ALIGN_START);
@@ -836,7 +1007,7 @@ static void build_launcher_window(GtkApplication *app,
 	st->scr = gtk_scrolled_window_new();
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(st->scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(st->scr, TRUE);
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(st->scr), st->flow);
 
@@ -852,6 +1023,8 @@ static void on_launcher_activate(GtkApplication *app, gpointer data)
 
 	st->app = app;
 	st->items = g_ptr_array_new_with_free_func(app_item_free);
+	st->vis_items = g_ptr_array_new();
+	st->sel_idx = -1;
 	st->css = gtk_css_provider_new();
 	gtk_style_context_add_provider_for_display(
 		gdk_display_get_default(), GTK_STYLE_PROVIDER(st->css),
@@ -950,6 +1123,8 @@ struct ms_launcher_handle *ms_launcher_attach(GtkApplication *app,
 	st->daemon_mode = true;
 	st->embedded = true;
 	st->items = g_ptr_array_new_with_free_func(app_item_free);
+	st->vis_items = g_ptr_array_new();
+	st->sel_idx = -1;
 	build_launcher_window(app, st);
 	populate_apps(st);
 	attach_app_dir_monitors(st);

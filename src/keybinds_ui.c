@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "i18n.h"
@@ -230,6 +231,9 @@ struct kb_ui_state {
 	struct kb_portal_ctx	*portal;
 	guint			token_seq;
 	char			kdl_path[MS_PATH_MAX];
+	int64_t			kdl_mtime_sec;
+	int64_t			kdl_mtime_nsec;
+	int64_t			kdl_size;
 	struct ms_keybind_list	list;
 
 	GtkWidget		*count_lbl;
@@ -1556,7 +1560,7 @@ GtkWidget *ms_keybinds_ui_create(GtkWindow *parent_win,
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(scr, TRUE);
 	gtk_widget_set_margin_end(body, 6);
 	gtk_widget_set_margin_bottom(body, 10);
@@ -1609,6 +1613,8 @@ GtkWidget *ms_keybinds_ui_create(GtkWindow *parent_win,
 void ms_keybinds_ui_on_enter(GtkWidget *page)
 {
 	struct kb_ui_state *st;
+	struct stat sb;
+	bool same_file = false;
 
 	if (!page)
 		return;
@@ -1616,6 +1622,17 @@ void ms_keybinds_ui_on_enter(GtkWidget *page)
 	if (!st || st->destroyed)
 		return;
 	stop_recording(st);
+	if (stat(st->kdl_path, &sb) == 0) {
+		same_file = st->loaded &&
+			    (int64_t)sb.st_mtim.tv_sec == st->kdl_mtime_sec &&
+			    (int64_t)sb.st_mtim.tv_nsec == st->kdl_mtime_nsec &&
+			    (int64_t)sb.st_size == st->kdl_size;
+		if (same_file)
+			return;
+		st->kdl_mtime_sec = (int64_t)sb.st_mtim.tv_sec;
+		st->kdl_mtime_nsec = (int64_t)sb.st_mtim.tv_nsec;
+		st->kdl_size = (int64_t)sb.st_size;
+	}
 	ms_keybinds_load_kdl(st->kdl_path, &st->list);
 	st->loaded = true;
 	rebuild_kb_rows(st);

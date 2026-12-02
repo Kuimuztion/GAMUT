@@ -19,6 +19,9 @@
 #define IU_FILTER_BARE		4
 #define IU_FILTER_APPLIED	5
 #define IU_MAX_ROWS		200
+#define IU_INITIAL_BATCH	12
+#define IU_IDLE_BATCH		10
+#define IU_SUMMARY_DEBOUNCE_MS	60U
 
 struct icon_ui_ctx;
 
@@ -72,6 +75,12 @@ struct icon_ui_ctx {
 	GtkWidget			*filter_btns[6];
 	int				filter;
 	int				mgr_shown;
+	size_t				render_cursor;
+	guint				render_idle_id;
+	guint				summary_timer_id;
+	GHashTable			*tex_cache;
+	bool				mgr_open;
+	bool				mgr_dirty;
 	struct ms_app_icon_list		apps;
 };
 
@@ -121,13 +130,25 @@ static void set_active_btn(GtkWidget **btns, int cnt, int active)
 	}
 }
 
-static void load_picture_file(GtkWidget *pic, const char *path, int sz)
+static void load_picture_file_cached(struct icon_ui_ctx *c, GtkWidget *pic,
+				     const char *path, int sz)
 {
-	GdkPixbuf *pb;
 	GdkTexture *tex;
+	GdkPixbuf *pb;
 
-	if (!path || path[0] == '\0' ||
-	    !g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+	if (!path || path[0] == '\0') {
+		gtk_picture_set_paintable(GTK_PICTURE(pic), NULL);
+		return;
+	}
+	if (c && c->tex_cache && sz == 46) {
+		tex = g_hash_table_lookup(c->tex_cache, path);
+		if (tex) {
+			gtk_picture_set_paintable(GTK_PICTURE(pic),
+						  GDK_PAINTABLE(tex));
+			return;
+		}
+	}
+	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
 		gtk_picture_set_paintable(GTK_PICTURE(pic), NULL);
 		return;
 	}
@@ -139,7 +160,15 @@ static void load_picture_file(GtkWidget *pic, const char *path, int sz)
 	G_GNUC_END_IGNORE_DEPRECATIONS
 	g_object_unref(pb);
 	gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
-	g_object_unref(tex);
+	if (c && c->tex_cache && sz == 46)
+		g_hash_table_insert(c->tex_cache, g_strdup(path), tex);
+	else
+		g_object_unref(tex);
+}
+
+static void load_picture_file(GtkWidget *pic, const char *path, int sz)
+{
+	load_picture_file_cached(NULL, pic, path, sz);
 }
 
 /* ---------- 1. 后台异步单图标工作台（如 grok.png） ---------- */
@@ -386,13 +415,20 @@ static void on_row_gen_clicked(GtkButton *btn, gpointer data)
 	plate = ms_icon_pick_plate(&e->info, e->mode, c->cfg, c->pal);
 	if (ms_icon_process(src, e->out_path, e->mode, plate,
 			    c->cfg->icon_out_size) == 0) {
+		e->analyzed = true;
 		e->generated = true;
+		e->manual = true;
 		e->compliant = ms_icon_verify_compliant(
 			e->out_path, c->cfg->icon_out_size, NULL);
 		e->check_state = e->compliant ? MS_ICON_CHK_GENERATED :
 						MS_ICON_CHK_FAILED;
+		ms_icon_watcher_mark_manual(c->watcher, e, c->cfg, c->pal);
+		if (c->tex_cache)
+			g_hash_table_remove(c->tex_cache, e->out_path);
+		ms_shell_ipc_send("icons");
 		rebuild_manager_list(c);
-		notify_msg(c, "已重新生成并通过圆形 480×480 终检", false);
+		notify_msg(c, "已手动生成并锁定图标（后续巡检不再覆盖）",
+			   false);
 	} else {
 		notify_msg(c, "图标生成失败", false);
 	}
@@ -410,16 +446,26 @@ static void on_row_apply_clicked(GtkButton *btn, gpointer data)
 	e = &c->apps.items[idx];
 	if (e->applied) {
 		if (ms_icon_restore_desktop(e) == 0) {
+			e->manual = true;
+			ms_icon_watcher_mark_manual(c->watcher, e,
+						    c->cfg, c->pal);
+			ms_shell_ipc_send("icons");
 			rebuild_manager_list(c);
-			notify_msg(c, "已还原应用原始图标", false);
+			notify_msg(c, "已还原原始图标并锁定（自动巡检不覆盖）",
+				   false);
 		}
 		return;
 	}
 	if (!e->generated)
 		ms_icon_auto_process_entry(e, c->cfg, c->pal, false);
 	if (ms_icon_apply_desktop(e) == 0) {
+		e->manual = true;
+		ms_icon_watcher_mark_manual(c->watcher, e, c->cfg, c->pal);
+		if (c->tex_cache)
+			g_hash_table_remove(c->tex_cache, e->out_path);
+		ms_shell_ipc_send("icons");
 		rebuild_manager_list(c);
-		notify_msg(c, "已写入 ~/.local/share/applications 生效",
+		notify_msg(c, "已写入 ~/.local/share/applications 生效并锁定",
 			   false);
 	} else {
 		notify_msg(c, "应用图标失败", false);
@@ -452,9 +498,9 @@ static GtkWidget *make_manager_row(struct icon_ui_ctx *c, size_t idx)
 	gtk_widget_add_css_class(row, "ms-icon-row");
 	gtk_widget_set_size_request(orig_pic, 46, 46);
 	gtk_widget_set_size_request(out_pic, 46, 46);
-	load_picture_file(orig_pic, e->icon_path, 46);
+	load_picture_file_cached(c, orig_pic, e->icon_path, 46);
 	if (e->generated)
-		load_picture_file(out_pic, e->out_path, 46);
+		load_picture_file_cached(c, out_pic, e->out_path, 46);
 
 	gtk_widget_add_css_class(name, "ms-tile-title");
 	gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
@@ -471,6 +517,13 @@ static GtkWidget *make_manager_row(struct icon_ui_ctx *c, size_t idx)
 	gtk_box_append(GTK_BOX(top), name);
 	gtk_box_append(GTK_BOX(top), badge);
 	gtk_box_append(GTK_BOX(top), chk);
+	if (e->manual) {
+		GtkWidget *mb = gtk_label_new(ms_tr("手动锁定", "Manual"));
+
+		gtk_widget_add_css_class(mb, "ms-badge");
+		gtk_widget_add_css_class(mb, "ms-badge-pri");
+		gtk_box_append(GTK_BOX(top), mb);
+	}
 	meta = g_strdup_printf("策略：%s · 圆内 %.0f%% · 四角 %.0f%%",
 			       ms_icon_mode_label(e->info.recommended),
 			       e->info.inside_ratio * 100.0,
@@ -555,16 +608,28 @@ static void update_summary_labels(struct icon_ui_ctx *c)
 	}
 
 	if (c->theme.theme_name[0] != '\0') {
+		const char *watch_st;
+
+		if (c->stats.preempting)
+			watch_st = ms_tr("新应用抢占优先查验中",
+					 "Preempting new apps");
+		else if (c->stats.known_total > 0 &&
+			 c->stats.normal_pending == 0 &&
+			 c->stats.priority_pending == 0 &&
+			 c->stats.verified_total >= c->stats.known_total)
+			watch_st = ms_tr("已全部核验锁定（免重复扫描）",
+					 "All verified & locked (no loops)");
+		else
+			watch_st = ms_tr("实时监听新应用",
+					 "Live new-app watch");
 		theme_txt = g_strdup_printf(
 			MS_TR("当前图标皮肤：%s（%d 目录 · 索引 %d 图标）"
-			      "· 每 %d 秒自动巡检 · %s",
+			      "· 每 %d 秒检查变更 · %s",
 			      "Active icon theme: %s (%d dirs · %d icons) · "
-			      "Scan every %d s · %s"),
+			      "Check every %d s · %s"),
 			c->theme.theme_name, c->theme.theme_dir_count,
 			c->theme.indexed_icons, c->cfg->icon_scan_interval,
-			c->stats.preempting ?
-			ms_tr("新应用抢占优先查验中", "Preempting new apps") :
-			ms_tr("实时监听新应用", "Live new-app watch"));
+			watch_st);
 		gtk_label_set_text(GTK_LABEL(c->theme_lbl), theme_txt);
 		g_free(theme_txt);
 	}
@@ -593,22 +658,85 @@ static void update_summary_labels(struct icon_ui_ctx *c)
 	gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(c->mgr_pbar), frac);
 }
 
+static gboolean on_summary_timer(gpointer data)
+{
+	struct icon_ui_ctx *c = data;
+
+	c->summary_timer_id = 0;
+	update_summary_labels(c);
+	return G_SOURCE_REMOVE;
+}
+
+static void schedule_summary_update(struct icon_ui_ctx *c)
+{
+	if (!c || c->summary_timer_id != 0)
+		return;
+	c->summary_timer_id = g_timeout_add(IU_SUMMARY_DEBOUNCE_MS,
+					    on_summary_timer, c);
+}
+
+static void cancel_manager_render(struct icon_ui_ctx *c)
+{
+	if (c && c->render_idle_id != 0) {
+		g_source_remove(c->render_idle_id);
+		c->render_idle_id = 0;
+	}
+}
+
+static void append_manager_batch(struct icon_ui_ctx *c, int limit)
+{
+	int added = 0;
+
+	while (c->render_cursor < c->apps.count &&
+	       c->mgr_shown < IU_MAX_ROWS && added < limit) {
+		size_t idx = c->render_cursor++;
+
+		if (!entry_matches_filter(&c->apps.items[idx], c->filter))
+			continue;
+		gtk_box_append(GTK_BOX(c->mgr_list_box),
+			       make_manager_row(c, idx));
+		++c->mgr_shown;
+		++added;
+	}
+}
+
+static gboolean on_manager_render_idle(gpointer data)
+{
+	struct icon_ui_ctx *c = data;
+
+	if (!c->mgr_open) {
+		c->render_idle_id = 0;
+		c->mgr_dirty = true;
+		return G_SOURCE_REMOVE;
+	}
+	append_manager_batch(c, IU_IDLE_BATCH);
+	if (c->render_cursor >= c->apps.count || c->mgr_shown >= IU_MAX_ROWS) {
+		c->render_idle_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
 static void rebuild_manager_list(struct icon_ui_ctx *c)
 {
 	GtkWidget *ch;
-	size_t i;
 
+	cancel_manager_render(c);
+	if (!c->mgr_open) {
+		c->mgr_dirty = true;
+		schedule_summary_update(c);
+		return;
+	}
 	while ((ch = gtk_widget_get_first_child(c->mgr_list_box)))
 		gtk_box_remove(GTK_BOX(c->mgr_list_box), ch);
 
 	c->mgr_shown = 0;
-	for (i = 0; i < c->apps.count && c->mgr_shown < IU_MAX_ROWS; ++i) {
-		if (!entry_matches_filter(&c->apps.items[i], c->filter))
-			continue;
-		gtk_box_append(GTK_BOX(c->mgr_list_box),
-			       make_manager_row(c, i));
-		++c->mgr_shown;
-	}
+	c->render_cursor = 0;
+	c->mgr_dirty = false;
+	/* 首帧仅构建铺满可视区的前 12 行，剩余条目空闲分帧无卡顿补齐 */
+	append_manager_batch(c, IU_INITIAL_BATCH);
+	if (c->render_cursor < c->apps.count && c->mgr_shown < IU_MAX_ROWS)
+		c->render_idle_id = g_idle_add(on_manager_render_idle, c);
 	update_summary_labels(c);
 }
 
@@ -628,7 +756,7 @@ static void on_watch_event(const struct ms_icon_watch_event *ev, void *data)
 				 ev->new_apps);
 			notify_msg(c, msg, false);
 		}
-		update_summary_labels(c);
+		schedule_summary_update(c);
 		return;
 	}
 
@@ -640,13 +768,18 @@ static void on_watch_event(const struct ms_icon_watch_event *ev, void *data)
 		round_done = ev->stats.normal_pending == 0 &&
 			     ev->stats.priority_pending == 0 &&
 			     ev->stats.round_total > 0;
-		if (is_new && entry_matches_filter(&ev->entry, c->filter) &&
-		    c->mgr_shown < IU_MAX_ROWS) {
+		if (!c->mgr_open) {
+			c->mgr_dirty = true;
+		} else if (is_new && c->render_idle_id == 0 &&
+			   entry_matches_filter(&ev->entry, c->filter) &&
+			   c->mgr_shown < IU_MAX_ROWS) {
 			gtk_box_append(GTK_BOX(c->mgr_list_box),
 				       make_manager_row(c, idx));
 			++c->mgr_shown;
 		} else if (!is_new && (round_done || ev->is_priority)) {
-			/* 轮次结束或高优抢占完成时一次性刷新全部缩略图与徽章 */
+			if (c->tex_cache && ev->entry.out_path[0] != '\0')
+				g_hash_table_remove(c->tex_cache,
+						    ev->entry.out_path);
 			rebuild_manager_list(c);
 		}
 		if (ev->is_priority) {
@@ -670,7 +803,7 @@ static void on_watch_event(const struct ms_icon_watch_event *ev, void *data)
 			notify_msg(c, msg, false);
 		}
 	}
-	update_summary_labels(c);
+	schedule_summary_update(c);
 }
 
 static void ensure_watcher_running(struct icon_ui_ctx *c)
@@ -690,9 +823,11 @@ static void on_open_manager(GtkButton *btn, gpointer data)
 	struct icon_ui_ctx *c = data;
 
 	(void)btn;
+	c->mgr_open = true;
 	gtk_stack_set_visible_child_name(GTK_STACK(c->stack), "manager");
 	ensure_watcher_running(c);
-	rebuild_manager_list(c);
+	if (c->mgr_dirty || c->mgr_shown == 0)
+		rebuild_manager_list(c);
 }
 
 static void on_back_overview(GtkButton *btn, gpointer data)
@@ -700,6 +835,8 @@ static void on_back_overview(GtkButton *btn, gpointer data)
 	struct icon_ui_ctx *c = data;
 
 	(void)btn;
+	c->mgr_open = false;
+	cancel_manager_render(c);
 	gtk_stack_set_visible_child_name(GTK_STACK(c->stack), "overview");
 }
 
@@ -712,7 +849,8 @@ static void on_force_regen_clicked(GtkButton *btn, gpointer data)
 	if (c->watcher) {
 		ms_icon_watcher_update_cfg(c->watcher, c->cfg, c->pal);
 		ms_icon_watcher_force_rescan(c->watcher);
-		notify_msg(c, "已重新查询当前皮肤并启动全量重生成...", false);
+		ms_shell_ipc_send("icons");
+		notify_msg(c, "已解除核验锁定并启动全量重生成...", false);
 	}
 }
 
@@ -724,6 +862,9 @@ static void on_apply_all_clicked(GtkButton *btn, gpointer data)
 
 	(void)btn;
 	ms_icon_batch_apply_all(&c->apps, &cnt);
+	ms_icon_watcher_sync_entries(c->watcher, &c->apps,
+				     c->cfg, c->pal, false);
+	ms_shell_ipc_send("icons");
 	rebuild_manager_list(c);
 	snprintf(msg, sizeof(msg),
 		 "已一键将 %d 个合规圆形图标应用至 ~/.local/share/applications",
@@ -735,12 +876,20 @@ static void on_restore_all_clicked(GtkButton *btn, gpointer data)
 {
 	struct icon_ui_ctx *c = data;
 	int cnt = 0;
+	size_t i;
 	char msg[128];
 
 	(void)btn;
 	ms_icon_batch_restore_all(&c->apps, &cnt);
+	for (i = 0; i < c->apps.count; ++i) {
+		if (c->apps.items[i].analyzed)
+			c->apps.items[i].manual = true;
+	}
+	ms_icon_watcher_sync_entries(c->watcher, &c->apps,
+				     c->cfg, c->pal, true);
+	ms_shell_ipc_send("icons");
 	rebuild_manager_list(c);
-	snprintf(msg, sizeof(msg), "已一键还原 %d 个应用原始图标", cnt);
+	snprintf(msg, sizeof(msg), "已一键还原 %d 个应用原始图标并锁定", cnt);
 	notify_msg(c, msg, false);
 }
 
@@ -816,6 +965,11 @@ static void on_ctx_destroy(GtkWidget *w, gpointer data)
 	struct icon_ui_ctx *c = data;
 
 	(void)w;
+	cancel_manager_render(c);
+	if (c->summary_timer_id) {
+		g_source_remove(c->summary_timer_id);
+		c->summary_timer_id = 0;
+	}
 	if (c->watcher) {
 		ms_icon_watcher_stop(c->watcher);
 		c->watcher = NULL;
@@ -826,6 +980,7 @@ static void on_ctx_destroy(GtkWidget *w, gpointer data)
 		guard_unref(c->guard);
 		c->guard = NULL;
 	}
+	g_clear_pointer(&c->tex_cache, g_hash_table_destroy);
 	ms_icon_list_destroy(&c->apps);
 	g_free(c);
 }
@@ -903,7 +1058,7 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_margin_end(body, 6);
 
 	gtk_label_set_xalign(GTK_LABEL(gtitle1), 0.0);
@@ -1095,7 +1250,7 @@ static GtkWidget *build_manager(struct icon_ui_ctx *c)
 	c->mgr_list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(scr, TRUE);
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scr),
 				      c->mgr_list_box);
@@ -1125,11 +1280,13 @@ GtkWidget *ms_icon_ui_create(GtkWindow *parent_win,
 	c->guard->alive = 1;
 	c->guard->c = c;
 	ms_icon_list_init(&c->apps);
+	c->tex_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
+					     g_free, g_object_unref);
+	c->mgr_dirty = true;
 
 	c->stack = gtk_stack_new();
-	gtk_stack_set_transition_type(
-		GTK_STACK(c->stack),
-		GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
+	gtk_stack_set_transition_type(GTK_STACK(c->stack),
+				      GTK_STACK_TRANSITION_TYPE_NONE);
 	gtk_stack_add_named(GTK_STACK(c->stack), build_overview(c), "overview");
 	gtk_stack_add_named(GTK_STACK(c->stack), build_manager(c), "manager");
 

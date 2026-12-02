@@ -4,6 +4,7 @@
 #include <glib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "config.h"
 
@@ -52,6 +53,8 @@ void ms_config_defaults(struct ms_config *cfg)
 	cfg->theme_mode = MS_THEME_DARK;
 	cfg->bar_style = MS_BAR_ISLANDS;
 	cfg->ws_mode = MS_WS_AUTO;
+	cfg->ws_style = MS_WS_STYLE_COMPACT;
+	cfg->dock_mode = MS_DOCK_ALWAYS;
 	cfg->module_flags = MS_MOD_DEFAULT;
 	copy_str(cfg->font_family, sizeof(cfg->font_family), "Roboto");
 	cfg->font_size = 13;
@@ -105,6 +108,12 @@ void ms_config_clamp(struct ms_config *cfg)
 		cfg->bar_style = MS_BAR_ISLANDS;
 	if (cfg->ws_mode < MS_WS_AUTO || cfg->ws_mode > MS_WS_PREVIEW)
 		cfg->ws_mode = MS_WS_AUTO;
+	if (cfg->ws_style < MS_WS_STYLE_COMPACT ||
+	    cfg->ws_style > MS_WS_STYLE_HIDDEN)
+		cfg->ws_style = MS_WS_STYLE_COMPACT;
+	if (cfg->dock_mode < MS_DOCK_ALWAYS ||
+	    cfg->dock_mode > MS_DOCK_HIDDEN)
+		cfg->dock_mode = MS_DOCK_ALWAYS;
 	if (cfg->font_family[0] == '\0')
 		copy_str(cfg->font_family, sizeof(cfg->font_family), "Roboto");
 
@@ -224,6 +233,28 @@ static void read_enums(GKeyFile *kf, struct ms_config *cfg)
 		g_free(str);
 	}
 
+	str = g_key_file_get_string(kf, "layout", "ws_style", NULL);
+	if (str) {
+		if (strcmp(str, "full") == 0)
+			cfg->ws_style = MS_WS_STYLE_FULL;
+		else if (strcmp(str, "hidden") == 0)
+			cfg->ws_style = MS_WS_STYLE_HIDDEN;
+		else
+			cfg->ws_style = MS_WS_STYLE_COMPACT;
+		g_free(str);
+	}
+
+	str = g_key_file_get_string(kf, "layout", "dock_mode", NULL);
+	if (str) {
+		if (strcmp(str, "autohide") == 0)
+			cfg->dock_mode = MS_DOCK_AUTOHIDE;
+		else if (strcmp(str, "hidden") == 0)
+			cfg->dock_mode = MS_DOCK_HIDDEN;
+		else
+			cfg->dock_mode = MS_DOCK_ALWAYS;
+		g_free(str);
+	}
+
 	str = g_key_file_get_string(kf, "ui", "language", NULL);
 	if (str) {
 		if (strcmp(str, "en") == 0)
@@ -268,6 +299,10 @@ static void read_strings_and_seeds(GKeyFile *kf, struct ms_config *cfg)
 				cfg->module_flags |= MS_MOD_NATURAL_SCROLL;
 			if (ver < 4)
 				cfg->module_flags &= ~MS_MOD_WINDOW;
+			if (ver < 5)
+				cfg->module_flags |= MS_MOD_NOTIF |
+						     MS_MOD_CLIPBOARD |
+						     MS_MOD_DEVICES;
 		}
 	}
 
@@ -402,6 +437,30 @@ static const char *ws_mode_name(enum ms_ws_mode mode)
 	}
 }
 
+static const char *ws_style_name(enum ms_ws_style style)
+{
+	switch (style) {
+	case MS_WS_STYLE_FULL:
+		return "full";
+	case MS_WS_STYLE_HIDDEN:
+		return "hidden";
+	default:
+		return "compact";
+	}
+}
+
+static const char *dock_mode_name(enum ms_dock_mode mode)
+{
+	switch (mode) {
+	case MS_DOCK_AUTOHIDE:
+		return "autohide";
+	case MS_DOCK_HIDDEN:
+		return "hidden";
+	default:
+		return "always";
+	}
+}
+
 int ms_config_save_to(const char *path, const struct ms_config *cfg)
 {
 	GKeyFile *kf;
@@ -431,9 +490,13 @@ int ms_config_save_to(const char *path, const struct ms_config *cfg)
 	g_key_file_set_string(kf, "layout", "bar_style",
 			      cfg->bar_style == MS_BAR_FULLBAR ?
 			      "fullbar" : "islands");
-	g_key_file_set_integer(kf, "layout", "config_version", 4);
+	g_key_file_set_integer(kf, "layout", "config_version", 5);
 	g_key_file_set_string(kf, "layout", "ws_mode",
 			      ws_mode_name(cfg->ws_mode));
+	g_key_file_set_string(kf, "layout", "ws_style",
+			      ws_style_name(cfg->ws_style));
+	g_key_file_set_string(kf, "layout", "dock_mode",
+			      dock_mode_name(cfg->dock_mode));
 	g_key_file_set_integer(kf, "layout", "module_flags",
 			       (int)cfg->module_flags);
 	g_key_file_set_integer(kf, "layout", "bar_height", cfg->bar_height);
@@ -613,4 +676,38 @@ bool ms_config_effective_dark(const struct ms_config *cfg)
 		return false;
 	/* 自动模式：壁纸平均相对亮度低于 0.52 时启用深色主题 */
 	return cfg->wall_luma < 0.52;
+}
+
+bool ms_strip_deleted_suffix(char *path)
+{
+	static const char suffix[] = " (deleted)";
+	size_t slen = sizeof(suffix) - 1;
+	size_t len;
+
+	if (!path)
+		return false;
+	len = strlen(path);
+	if (len <= slen || strcmp(path + len - slen, suffix) != 0)
+		return false;
+	/* 若磁盘上不存在带后缀的同名文件，说明是内核标记的已替换旧二进制 */
+	if (access(path, F_OK) == 0)
+		return false;
+	path[len - slen] = '\0';
+	return true;
+}
+
+void ms_self_exe_path(char *buf, size_t cap, bool avoid_test_bin)
+{
+	ssize_t n;
+
+	if (!buf || cap == 0)
+		return;
+	n = readlink("/proc/self/exe", buf, cap - 1);
+	if (n > 0 && (size_t)n < cap) {
+		buf[n] = '\0';
+		ms_strip_deleted_suffix(buf);
+		if (!avoid_test_bin || !strstr(buf, "test_core"))
+			return;
+	}
+	snprintf(buf, cap, "%s", MS_APP_NAME);
 }

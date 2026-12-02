@@ -317,4 +317,44 @@ double ms_dock_clamp_drag_x(double raw_x, double min_x, double max_x);
 double ms_dock_anim_step(double cur, double target, double dt_sec,
 			 double rate, double snap_eps);
 
+/*
+ * ms_dock_should_skip_window - 判断桌面窗口是否应从任务栏过滤隐藏
+ * @app_id: 应用标识（可为 NULL）
+ * @title:  窗口标题（可为 NULL）
+ *
+ * 过滤空标识且空标题的匿名辅助表面，以及顶栏/任务栏/输入法等壳层组件；
+ * 具备有效 app_id 的新开窗口即便标题尚未填充也立即放行展示。
+ *
+ * 返回值: true 表示跳过不展示，false 表示正常展示。
+ * 线程安全: 是。
+ */
+bool ms_dock_should_skip_window(const char *app_id, const char *title);
+
+/*
+ * ms_dock_niri_parse_windows - 解析 Niri 窗口列表 JSON 为窗口快照数组
+ * @json:      支持裸数组 [...]、{"Ok":{"Windows":[...]}} 与 WindowsChanged
+ * @wins_out:  输出堆分配窗口数组指针（调用方用 free 释放），非 NULL
+ * @count_out: 输出有效窗口数量，非 NULL
+ *
+ * 返回值: 0 成功；-EINVAL 参数非法；-ENOMEM 内存不足。
+ * 线程安全: 是。
+ */
+int ms_dock_niri_parse_windows(const char *json, struct ms_dock_win **wins_out,
+			       size_t *count_out);
+
+/*
+ * ms_dock_niri_apply_event - 将单行 Niri EventStream JSON 增量合入窗口表
+ * @line:  单行事件 JSON（不含或含尾部换行均可），可为 NULL
+ * @wins:  输入/输出窗口数组指针（内部按需 realloc/free），非 NULL
+ * @count: 输入/输出窗口数量指针，非 NULL
+ *
+ * 仅在窗口集合、标题/app_id 或聚焦态发生变化时返回 true，其余合成器事件
+ * （如工作区、布局、键盘等）以 O(1) 立即忽略，避免无效重绘。
+ *
+ * 返回值: true 表示窗口状态已更新，false 表示无关事件或无变化。
+ * 线程安全: 是（仅操作传入对象）。
+ */
+bool ms_dock_niri_apply_event(const char *line, struct ms_dock_win **wins,
+			      size_t *count);
+
 #endif /* MATERIAL_SHELL_DOCK_MODEL_H */

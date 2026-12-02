@@ -24,7 +24,7 @@
 #define MS_DEBOUNCE_CSS_MS	120
 #define MS_DEBOUNCE_LAYOUT_MS	260
 #define MS_MAX_SLIDERS		24
-#define MS_MAX_SWITCHES		16
+#define MS_MAX_SWITCHES		24
 #define MS_MAX_WALL_CARDS	48
 #define MS_WALL_WORKERS		2
 #define MS_WALL_THUMB_W		288
@@ -136,6 +136,8 @@ struct ms_app_state {
 	GtkWidget		*theme_btns[3];
 	GtkWidget		*style_btns[2];
 	GtkWidget		*ws_btns[3];
+	GtkWidget		*ws_style_btns[3];
+	GtkWidget		*dock_mode_btns[3];
 	GtkWidget		*font_dd;
 	GtkWidget		*font_entry;
 	GtkWidget		*wall_label;
@@ -163,6 +165,8 @@ struct ms_app_state {
 	struct ms_palette	pal;
 	guint			sync_source;
 	guint			boot_idle_id;
+	guint			prebuild_idle_id;
+	int			prebuild_next;
 	guint			lang_idle_id;
 	bool			pending_restart;
 	bool			syncing_ui;
@@ -366,6 +370,8 @@ static void sync_widgets_from_cfg(struct ms_app_state *st)
 	set_seg_active(st->theme_btns, 3, (int)st->cfg.theme_mode);
 	set_seg_active(st->style_btns, 2, (int)st->cfg.bar_style);
 	set_seg_active(st->ws_btns, 3, (int)st->cfg.ws_mode);
+	set_seg_active(st->ws_style_btns, 3, (int)st->cfg.ws_style);
+	set_seg_active(st->dock_mode_btns, 3, (int)st->cfg.dock_mode);
 
 	if (st->font_dd) {
 		for (i = 0; font_presets[i]; ++i) {
@@ -478,6 +484,31 @@ static void on_ws_seg_clicked(GtkButton *btn, gpointer data)
 	st->cfg.ws_mode = (enum ms_ws_mode)val;
 	set_seg_active(st->ws_btns, 3, val);
 	schedule_apply(st, true);
+}
+
+static void on_ws_style_seg_clicked(GtkButton *btn, gpointer data)
+{
+	struct ms_app_state *st = data;
+	int val = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "seg-val"));
+
+	if (st->syncing_ui)
+		return;
+	st->cfg.ws_style = (enum ms_ws_style)val;
+	set_seg_active(st->ws_style_btns, 3, val);
+	schedule_apply(st, true);
+}
+
+static void on_dock_mode_seg_clicked(GtkButton *btn, gpointer data)
+{
+	struct ms_app_state *st = data;
+	int val = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "seg-val"));
+
+	if (st->syncing_ui)
+		return;
+	st->cfg.dock_mode = (enum ms_dock_mode)val;
+	st->cfg.module_flags |= MS_MOD_BOTTOM_DOCK;
+	set_seg_active(st->dock_mode_btns, 3, val);
+	schedule_apply(st, false);
 }
 
 static void on_slider_changed(GtkRange *range, gpointer data)
@@ -1181,7 +1212,7 @@ static GtkWidget *make_scroll_page(GtkWidget **body_out)
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(scr, TRUE);
 	gtk_widget_set_margin_end(body, 6);
 	gtk_widget_set_margin_bottom(body, 8);
@@ -1288,43 +1319,86 @@ static GtkWidget *build_appearance_page(struct ms_app_state *st)
 static GtkWidget *build_layout_page(struct ms_app_state *st)
 {
 	const char *styles[2];
+	const char *ws_style_labels[3];
 	const char *ws_labels[3];
+	const char *dock_labels[3];
 	GtkWidget *body;
 	GtkWidget *page = make_scroll_page(&body);
 	GtkWidget *g1 = make_group_box(
-		ms_tr("顶栏形态与工作区后端", "Bar Style & Workspace Backend"));
+		ms_tr("顶栏与任务栏形态", "Bar & Dock Style"));
 	GtkWidget *g2 = make_group_box(
 		ms_tr("顶栏功能模块开关", "Top Bar Modules"));
 	GtkWidget *seg_style;
+	GtkWidget *seg_ws_style;
 	GtkWidget *seg_ws;
+	GtkWidget *seg_dock;
 
 	styles[0] = ms_tr("悬浮胶囊岛", "Islands");
 	styles[1] = ms_tr("磨砂通栏", "Full Bar");
+	ws_style_labels[0] = ms_tr("收缩胶囊", "Compact");
+	ws_style_labels[1] = ms_tr("完整列表", "Full List");
+	ws_style_labels[2] = ms_tr("不显示", "Hidden");
 	ws_labels[0] = ms_tr("自动", "Auto");
 	ws_labels[1] = ms_tr("Niri 原生", "Niri Native");
 	ws_labels[2] = ms_tr("预览胶囊", "Preview");
+	dock_labels[0] = ms_tr("常驻显示", "Always");
+	dock_labels[1] = ms_tr("自动收起", "Auto-Hide");
+	dock_labels[2] = ms_tr("永远隐藏", "Hidden");
 
 	seg_style = make_seg_group(styles, 2, st->style_btns,
 				   G_CALLBACK(on_style_seg_clicked), st);
+	seg_ws_style = make_seg_group(ws_style_labels, 3, st->ws_style_btns,
+				      G_CALLBACK(on_ws_style_seg_clicked), st);
 	seg_ws = make_seg_group(ws_labels, 3, st->ws_btns,
 				G_CALLBACK(on_ws_seg_clicked), st);
+	seg_dock = make_seg_group(dock_labels, 3, st->dock_mode_btns,
+				  G_CALLBACK(on_dock_mode_seg_clicked), st);
 	gtk_box_append(GTK_BOX(g1), make_tile(
 		"dashboard", ms_tr("顶栏几何形态", "Bar Geometry"),
 		ms_tr("在 Android 17 三岛悬浮与整条磨砂通栏间一键切换",
 		      "Switch between floating islands and full frosted bar"),
 		MS_TILE_TOP, seg_style));
 	gtk_box_append(GTK_BOX(g1), make_tile(
+		"view_carousel", ms_tr("左上角工作区显示", "Workspace Display"),
+		ms_tr("收缩胶囊仅占单枚徽章（滚轮切页、点击概览），"
+		      "也可切回完整列表或彻底隐藏",
+		      "Compact single pill (scroll switch, click overview), "
+		      "full list, or hidden"),
+		MS_TILE_MID, seg_ws_style));
+	gtk_box_append(GTK_BOX(g1), make_tile(
 		"desktop_windows", ms_tr("工作区后端模式", "Workspace Mode"),
 		ms_tr("自动模式：Niri 用原生工作区，Plasma 下用交互演示胶囊",
 		      "Auto uses native Niri workspaces when in Niri"),
-		MS_TILE_BOT, seg_ws));
+		MS_TILE_MID, seg_ws));
+	gtk_box_append(GTK_BOX(g1), make_tile(
+		"dock", ms_tr("底部任务栏模式", "Bottom Dock Mode"),
+		ms_tr("自动收起不占工作区（贴底滑出）；永远隐藏不占空间，"
+		      "单按 Win 键呼出 / 再按收回",
+		      "Auto-hide reveals on bottom edge; Hidden reserves 0px "
+		      "and toggles on single Super tap"),
+		MS_TILE_BOT, seg_dock));
 	gtk_box_append(GTK_BOX(body), g1);
 
+	add_switch_tile(st, g2, "notifications",
+			ms_tr("通知中心入口按钮", "Notification Center Button"),
+			ms_tr("位于启动器右侧，秒开查看全部历史通知与勿扰开关",
+			      "Quick-open notification history & DND"),
+			MS_TILE_TOP, MS_MOD_NOTIF, true);
+	add_switch_tile(st, g2, "content_paste",
+			ms_tr("剪贴板历史入口按钮", "Clipboard History Button"),
+			ms_tr("收录复制过的文字与图片，点击复制按钮即可复用",
+			      "Quick-open clipboard history with 1-click copy"),
+			MS_TILE_MID, MS_MOD_CLIPBOARD, true);
+	add_switch_tile(st, g2, "devices",
+			ms_tr("设备与分区入口按钮", "Devices & Storage Button"),
+			ms_tr("查看全部分区空间及 USB / Android 手机连接状态",
+			      "View disk partitions and USB/Android status"),
+			MS_TILE_MID, MS_MOD_DEVICES, true);
 	add_switch_tile(st, g2, "desktop_windows",
 			ms_tr("当前活动窗口标题", "Focused Window Title"),
 			ms_tr("左侧显示当前焦点应用窗口名称",
 			      "Show active window title on the left"),
-			MS_TILE_TOP, MS_MOD_WINDOW, true);
+			MS_TILE_MID, MS_MOD_WINDOW, true);
 	add_switch_tile(st, g2, "music_note",
 			ms_tr("媒体播放胶囊 (MPRIS)", "Media Pill (MPRIS)"),
 			ms_tr("播放音乐/视频时自动高亮显示 tertiary 点缀胶囊",
@@ -1360,13 +1434,7 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 			ms_tr("顶栏时钟显示秒数", "Show Seconds in Clock"),
 			ms_tr("开启后以 HH:MM:SS 每秒刷新中央时钟胶囊",
 			      "Display HH:MM:SS in center clock pill"),
-			MS_TILE_MID, MS_MOD_CLOCK_SECS, true);
-	add_switch_tile(st, g2, "layers",
-			ms_tr("底部运行窗口任务栏 (Waybar Dock)",
-			      "Bottom Running Apps Dock"),
-			ms_tr("桌面底部悬浮任务栏：左键切换窗口，右键关闭窗口",
-			      "Floating circular dock with drag & grouping"),
-			MS_TILE_BOT, MS_MOD_BOTTOM_DOCK, true);
+			MS_TILE_BOT, MS_MOD_CLOCK_SECS, true);
 	gtk_box_append(GTK_BOX(body), g2);
 	return page;
 }
@@ -1604,7 +1672,7 @@ static GtkWidget *build_nav_rail(struct ms_app_state *st)
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(nav_scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(nav_scr, TRUE);
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(nav_scr), nav_list);
 	gtk_box_append(GTK_BOX(rail), nav_scr);
@@ -1786,6 +1854,10 @@ static void on_window_destroy(GtkWidget *w, gpointer data)
 		g_source_remove(st->boot_idle_id);
 		st->boot_idle_id = 0;
 	}
+	if (st->prebuild_idle_id != 0) {
+		g_source_remove(st->prebuild_idle_id);
+		st->prebuild_idle_id = 0;
+	}
 	if (st->lang_idle_id != 0) {
 		g_source_remove(st->lang_idle_id);
 		st->lang_idle_id = 0;
@@ -1892,6 +1964,28 @@ static void trigger_page_enter(struct ms_app_state *st, int idx)
 		ms_dev_ui_on_enter(st->dev_page);
 }
 
+static gboolean on_prebuild_pages_idle(gpointer data)
+{
+	struct ms_app_state *st = data;
+
+	if (!st->win) {
+		st->prebuild_idle_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	while (st->prebuild_next < MS_NAV_COUNT) {
+		int idx = st->prebuild_next++;
+
+		if (!st->page_built[idx]) {
+			ensure_page_built(st, idx);
+			if (idx == 6 && st->defapp_page)
+				ms_default_apps_ui_on_enter(st->defapp_page);
+			return G_SOURCE_CONTINUE;
+		}
+	}
+	st->prebuild_idle_id = 0;
+	return G_SOURCE_REMOVE;
+}
+
 static gboolean on_post_present_boot(gpointer data)
 {
 	struct ms_app_state *st = data;
@@ -1899,6 +1993,11 @@ static gboolean on_post_present_boot(gpointer data)
 	st->boot_idle_id = 0;
 	update_bar_indicators(st);
 	trigger_page_enter(st, st->active_idx);
+	/* 首帧渲染完成后在低优先级空闲帧静默预建其余页面骨架，切页零延迟 */
+	st->prebuild_next = 0;
+	if (st->prebuild_idle_id == 0)
+		st->prebuild_idle_id = g_idle_add_full(
+			G_PRIORITY_LOW, on_prebuild_pages_idle, st, NULL);
 	return G_SOURCE_REMOVE;
 }
 
@@ -1933,9 +2032,9 @@ static GtkWidget *build_window_content(struct ms_app_state *st)
 	gtk_box_append(GTK_BOX(main_col), st->preview->root);
 
 	st->stack = gtk_stack_new();
+	/* Cairo 渲染下关闭双页离屏混叠过渡，左侧导航切页 0ms 瞬切零卡顿 */
 	gtk_stack_set_transition_type(GTK_STACK(st->stack),
-				      GTK_STACK_TRANSITION_TYPE_CROSSFADE);
-	gtk_stack_set_transition_duration(GTK_STACK(st->stack), 160);
+				      GTK_STACK_TRANSITION_TYPE_NONE);
 	gtk_widget_set_vexpand(st->stack, TRUE);
 
 	/* 各页面按需惰性构建，启动首帧仅装配当前展示页以缩短冷启耗时 */
@@ -1969,12 +2068,18 @@ static gboolean on_lang_rebuild_idle(gpointer data)
 		g_source_remove(st->boot_idle_id);
 		st->boot_idle_id = 0;
 	}
+	if (st->prebuild_idle_id != 0) {
+		g_source_remove(st->prebuild_idle_id);
+		st->prebuild_idle_id = 0;
+	}
 	cancel_wall_loader(st);
 	st->wall_load_started = false;
 	memset(st->page_built, 0, sizeof(st->page_built));
 	memset(st->theme_btns, 0, sizeof(st->theme_btns));
 	memset(st->style_btns, 0, sizeof(st->style_btns));
 	memset(st->ws_btns, 0, sizeof(st->ws_btns));
+	memset(st->ws_style_btns, 0, sizeof(st->ws_style_btns));
+	memset(st->dock_mode_btns, 0, sizeof(st->dock_mode_btns));
 	st->font_dd = NULL;
 	st->font_entry = NULL;
 	st->wall_label = NULL;

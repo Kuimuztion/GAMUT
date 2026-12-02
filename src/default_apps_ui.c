@@ -58,10 +58,13 @@ struct pick_async_req {
 struct defapp_ui_state {
 	gint			refcnt;
 	bool			destroyed;
+	bool			loaded;
+	bool			scan_inflight;
 	GtkWindow		*parent_win;
 	ms_defapp_ui_notify_fn	notify_cb;
 	void			*user_data;
 	char			circle_dir[MS_PATH_MAX];
+	GHashTable		*icon_cache;
 	GCancellable		*cancellable;
 	struct portal_pick_ctx	*active_portal;
 	guint			token_seq;
@@ -84,6 +87,7 @@ static void state_unref(struct defapp_ui_state *st)
 
 	if (!st || !g_atomic_int_dec_and_test(&st->refcnt))
 		return;
+	g_clear_pointer(&st->icon_cache, g_hash_table_destroy);
 	g_clear_object(&st->cancellable);
 	for (i = 0; i < MS_DEFAPP_COUNT; ++i)
 		ms_defapp_list_destroy(&st->rows[i].list);
@@ -132,8 +136,8 @@ static void portal_ctx_cleanup(struct defapp_ui_state *st)
 
 /* ---------- 1. 下拉框图标 + 名称 ListItemFactory ---------- */
 
-static bool load_circle_icon(GtkImage *img, const char *desktop_id,
-			     const char *circle_dir)
+static bool load_circle_icon(struct defapp_ui_state *st, GtkImage *img,
+			     const char *desktop_id)
 {
 	char stem[MS_ICON_ID_MAX];
 	char *dot;
@@ -141,13 +145,21 @@ static bool load_circle_icon(GtkImage *img, const char *desktop_id,
 	GdkPixbuf *pb;
 	GdkTexture *tex;
 
-	if (!desktop_id || desktop_id[0] == '\0' || circle_dir[0] == '\0')
+	if (!st || !desktop_id || desktop_id[0] == '\0' ||
+	    st->circle_dir[0] == '\0')
 		return false;
+	if (st->icon_cache) {
+		tex = g_hash_table_lookup(st->icon_cache, desktop_id);
+		if (tex) {
+			gtk_image_set_from_paintable(img, GDK_PAINTABLE(tex));
+			return true;
+		}
+	}
 	snprintf(stem, sizeof(stem), "%s", desktop_id);
 	dot = strrchr(stem, '.');
 	if (dot)
 		*dot = '\0';
-	cpath = g_strdup_printf("%s/%s.png", circle_dir, stem);
+	cpath = g_strdup_printf("%s/%s.png", st->circle_dir, stem);
 	if (!g_file_test(cpath, G_FILE_TEST_IS_REGULAR)) {
 		g_free(cpath);
 		return false;
@@ -162,19 +174,22 @@ static bool load_circle_icon(GtkImage *img, const char *desktop_id,
 	G_GNUC_END_IGNORE_DEPRECATIONS
 	g_object_unref(pb);
 	gtk_image_set_from_paintable(img, GDK_PAINTABLE(tex));
-	g_object_unref(tex);
+	if (st->icon_cache)
+		g_hash_table_insert(st->icon_cache, g_strdup(desktop_id), tex);
+	else
+		g_object_unref(tex);
 	return true;
 }
 
-static void bind_item_icon(GtkImage *img, const struct dd_item_info *info,
-			   const char *circle_dir)
+static void bind_item_icon(struct defapp_ui_state *st, GtkImage *img,
+			   const struct dd_item_info *info)
 {
 	if (info->kind == DD_ITEM_OTHER) {
 		gtk_image_set_from_icon_name(img, "folder-open-symbolic");
 		return;
 	}
 	if (info->kind == DD_ITEM_APP &&
-	    load_circle_icon(img, info->desktop_id, circle_dir))
+	    load_circle_icon(st, img, info->desktop_id))
 		return;
 	if (info->kind == DD_ITEM_APP && info->icon_str[0] != '\0') {
 		GIcon *gicon = g_icon_new_for_string(info->icon_str, NULL);
@@ -236,7 +251,7 @@ static void on_factory_bind(GtkSignalListItemFactory *fac,
 	if (!info || !ico || !lbl)
 		return;
 
-	bind_item_icon(GTK_IMAGE(ico), info, st->circle_dir);
+	bind_item_icon(st, GTK_IMAGE(ico), info);
 	gtk_label_set_text(GTK_LABEL(lbl), info->name);
 	if (info->kind == DD_ITEM_OTHER)
 		gtk_widget_add_css_class(box, "ms-defapp-other");
@@ -655,14 +670,13 @@ static GtkStringObject *make_dd_item(enum dd_item_kind kind,
 	return obj;
 }
 
-static void refresh_cat_row(struct defapp_cat_row *row)
+static void populate_cat_row_ui(struct defapp_cat_row *row)
 {
 	const struct ms_defapp_meta *meta = ms_defapp_meta_get(row->cat);
 	GListStore *store = g_list_store_new(GTK_TYPE_STRING_OBJECT);
 	guint sel_idx = 0;
 	size_t i;
 
-	ms_defapp_scan(row->cat, &row->list);
 	if (row->list.count == 0) {
 		GtkStringObject *ph = make_dd_item(
 			DD_ITEM_PLACEHOLDER, "", "未检测到已安装应用", "",
@@ -704,12 +718,68 @@ static void refresh_cat_row(struct defapp_cat_row *row)
 	g_object_unref(store);
 }
 
-static void refresh_all_rows(struct defapp_ui_state *st)
+static void refresh_cat_row(struct defapp_cat_row *row)
 {
+	ms_defapp_scan(row->cat, &row->list);
+	populate_cat_row_ui(row);
+}
+
+struct defapp_scan_job {
+	struct defapp_ui_state	*st;
+	struct ms_defapp_list	lists[MS_DEFAPP_COUNT];
+	bool			notify_done;
+};
+
+static gboolean on_scan_all_done(gpointer data)
+{
+	struct defapp_scan_job *j = data;
+	struct defapp_ui_state *st = j->st;
 	int i;
 
+	if (st && !st->destroyed) {
+		st->scan_inflight = false;
+		st->loaded = true;
+		for (i = 0; i < MS_DEFAPP_COUNT; ++i) {
+			ms_defapp_list_destroy(&st->rows[i].list);
+			st->rows[i].list = j->lists[i];
+			ms_defapp_list_init(&j->lists[i]);
+			populate_cat_row_ui(&st->rows[i]);
+		}
+		if (j->notify_done)
+			notify_host(st, "已重新扫描系统默认应用与已安装程序");
+	}
 	for (i = 0; i < MS_DEFAPP_COUNT; ++i)
-		refresh_cat_row(&st->rows[i]);
+		ms_defapp_list_destroy(&j->lists[i]);
+	state_unref(st);
+	g_free(j);
+	return G_SOURCE_REMOVE;
+}
+
+static gpointer defapp_scan_worker(gpointer data)
+{
+	struct defapp_scan_job *j = data;
+
+	ms_defapp_scan_all(j->lists);
+	g_idle_add(on_scan_all_done, j);
+	return NULL;
+}
+
+static void start_scan_all_async(struct defapp_ui_state *st, bool notify_done)
+{
+	struct defapp_scan_job *j;
+	GThread *th;
+	int i;
+
+	if (!st || st->destroyed || st->scan_inflight)
+		return;
+	st->scan_inflight = true;
+	j = g_new0(struct defapp_scan_job, 1);
+	j->st = state_ref(st);
+	j->notify_done = notify_done;
+	for (i = 0; i < MS_DEFAPP_COUNT; ++i)
+		ms_defapp_list_init(&j->lists[i]);
+	th = g_thread_new("ms-defapp-scan", defapp_scan_worker, j);
+	g_thread_unref(th);
 }
 
 static void on_refresh_clicked(GtkButton *btn, gpointer data)
@@ -717,8 +787,9 @@ static void on_refresh_clicked(GtkButton *btn, gpointer data)
 	struct defapp_ui_state *st = data;
 
 	(void)btn;
-	refresh_all_rows(st);
-	notify_host(st, "已重新扫描系统默认应用与已安装程序");
+	if (st->icon_cache)
+		g_hash_table_remove_all(st->icon_cache);
+	start_scan_all_async(st, true);
 }
 
 /* ---------- 4. 页面装配与生命周期释放 ---------- */
@@ -863,11 +934,13 @@ GtkWidget *ms_default_apps_ui_create(GtkWindow *parent_win,
 	st->notify_cb = notify_cb;
 	st->user_data = user_data;
 	st->cancellable = g_cancellable_new();
+	st->icon_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
+					       g_free, g_object_unref);
 	ms_icon_output_dir(st->circle_dir, sizeof(st->circle_dir));
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(scr, TRUE);
 	gtk_widget_set_margin_end(body, 6);
 	gtk_widget_set_margin_bottom(body, 8);
@@ -918,5 +991,6 @@ void ms_default_apps_ui_on_enter(GtkWidget *page)
 	st = g_object_get_data(G_OBJECT(page), "ms-defapp-state");
 	if (!st || st->destroyed)
 		return;
-	refresh_all_rows(st);
+	if (!st->loaded)
+		start_scan_all_async(st, false);
 }

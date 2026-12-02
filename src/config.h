@@ -48,6 +48,30 @@ enum ms_ws_mode {
 };
 
 /*
+ * enum ms_ws_style - 顶栏左上角工作区显示样式
+ * @MS_WS_STYLE_COMPACT: 收缩单胶囊（仅显示当前页，滚轮切页、点击概览）
+ * @MS_WS_STYLE_FULL:    完整列表（横向展开所有工作区编号）
+ * @MS_WS_STYLE_HIDDEN:  不显示工作区模块（释放左上角空间）
+ */
+enum ms_ws_style {
+	MS_WS_STYLE_COMPACT	= 0,
+	MS_WS_STYLE_FULL	= 1,
+	MS_WS_STYLE_HIDDEN	= 2,
+};
+
+/*
+ * enum ms_dock_mode - 底部任务栏显示与自动收起模式
+ * @MS_DOCK_ALWAYS:   常驻显示（占据底部工作区空间，默认）
+ * @MS_DOCK_AUTOHIDE: 自动收起（不占工作区，贴底滑出、离开收回）
+ * @MS_DOCK_HIDDEN:   永远隐藏（不占工作区，仅单按 Win 键呼出/收回）
+ */
+enum ms_dock_mode {
+	MS_DOCK_ALWAYS		= 0,
+	MS_DOCK_AUTOHIDE	= 1,
+	MS_DOCK_HIDDEN		= 2,
+};
+
+/*
  * enum ms_plate_style - 圆形图标底盘配色策略
  * @MS_PLATE_SMART:    依据 Logo 明暗自动选纯白或 Material 深灰底盘
  * @MS_PLATE_MATERIAL: 跟随当前壁纸动态生成的 Material 3 容器色
@@ -82,17 +106,21 @@ enum ms_ui_lang {
 #define MS_MOD_CLOCK_SECS	(1U << 7)	/* 顶栏时钟精确到秒 */
 #define MS_MOD_APPLY_WALL	(1U << 8)	/* 选壁纸时同时更换桌面壁纸 */
 #define MS_MOD_MIC		(1U << 9)	/* 显示 PipeWire 麦克风芯片 */
-#define MS_MOD_BOTTOM_DOCK	(1U << 10)	/* 启用底部 Waybar 任务栏 */
+#define MS_MOD_BOTTOM_DOCK	(1U << 10)	/* 启用底部圆形图标任务栏 */
 #define MS_MOD_NIGHT_LIGHT	(1U << 11)	/* 启用护眼暖色温滤镜 */
 #define MS_MOD_NATURAL_SCROLL	(1U << 12)	/* 触控板自然滚动方向 */
 #define MS_MOD_MOUSE_NAT_SCROLL	(1U << 13)	/* 鼠标滚轮自然滚动方向 */
+#define MS_MOD_NOTIF		(1U << 14)	/* 左上角通知中心入口按钮 */
+#define MS_MOD_CLIPBOARD	(1U << 15)	/* 左上角剪贴板历史入口按钮 */
+#define MS_MOD_DEVICES		(1U << 16)	/* 左上角设备与分区入口按钮 */
 
 #define MS_MOD_DEFAULT		(MS_MOD_MEDIA | \
 				 MS_MOD_METRICS | MS_MOD_NETWORK | \
 				 MS_MOD_AUDIO | MS_MOD_MIC | \
 				 MS_MOD_TRAY | MS_MOD_NIRI_BLUR | \
 				 MS_MOD_APPLY_WALL | MS_MOD_BOTTOM_DOCK | \
-				 MS_MOD_NATURAL_SCROLL)
+				 MS_MOD_NATURAL_SCROLL | MS_MOD_NOTIF | \
+				 MS_MOD_CLIPBOARD | MS_MOD_DEVICES)
 
 /*
  * struct ms_rgb - 8 位 sRGB 颜色三元组
@@ -111,6 +139,8 @@ struct ms_rgb {
  * @theme_mode:      明暗主题模式（enum ms_theme_mode）
  * @bar_style:       顶栏形态（enum ms_bar_style）
  * @ws_mode:         工作区后端选择（enum ms_ws_mode）
+ * @ws_style:        左上角工作区显示样式（enum ms_ws_style）
+ * @dock_mode:       底部任务栏显示模式（enum ms_dock_mode）
  * @module_flags:    MS_MOD_* 功能开关位掩码
  * @wallpaper:       壁纸绝对路径（UTF-8，空串表示未指定）
  * @font_family:     顶栏 UI 主字体族名（默认 "Inter"）
@@ -159,6 +189,8 @@ struct ms_config {
 	enum ms_theme_mode	theme_mode;
 	enum ms_bar_style	bar_style;
 	enum ms_ws_mode		ws_mode;
+	enum ms_ws_style	ws_style;
+	enum ms_dock_mode	dock_mode;
 	unsigned int		module_flags;
 	char			wallpaper[MS_PATH_MAX];
 	char			font_family[MS_FONT_MAX];
@@ -294,5 +326,33 @@ int ms_detect_plasma_wallpaper(char *buf, size_t cap);
  * 线程安全: 是。
  */
 bool ms_config_effective_dark(const struct ms_config *cfg);
+
+/*
+ * ms_strip_deleted_suffix - 剥离 Linux /proc/self/exe 末尾的 " (deleted)"
+ * @path: 可写路径字符串缓冲区，可为 NULL
+ *
+ * 当程序运行期间磁盘上的可执行文件被重新编译或覆盖替换时，Linux 内核
+ * readlink("/proc/self/exe") 会在路径末尾追加 " (deleted)"。仅在带后缀
+ * 的完整路径本身不存在时剥离该后缀，避免将失效路径写入配置或用于拉起
+ * 进程，同时不误伤真实存在且以该后缀命名的文件。
+ *
+ * 返回值: true 表示已剥离后缀，false 表示未改动。
+ * 线程安全: 是（仅操作调用方缓冲区并执行只读 access）。
+ */
+bool ms_strip_deleted_suffix(char *path);
+
+/*
+ * ms_self_exe_path - 解析当前进程可执行文件的规范路径
+ * @buf:            接收路径的输出缓冲区，非 NULL
+ * @cap:            缓冲区容量（字节）
+ * @avoid_test_bin: true 时若路径含 "test_core" 则回退写入 MS_APP_NAME
+ *
+ * 读取 /proc/self/exe 并自动清理内核在覆盖编译后附加的 " (deleted)" 后缀；
+ * 若读取失败或被单元测试屏蔽，则安全回退为 MS_APP_NAME。
+ *
+ * 返回值: 无。
+ * 线程安全: 是。
+ */
+void ms_self_exe_path(char *buf, size_t cap, bool avoid_test_bin);
 
 #endif /* MATERIAL_SHELL_CONFIG_H */

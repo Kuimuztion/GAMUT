@@ -25,6 +25,10 @@ struct sys_res_opt {
 };
 
 struct sys_ui_state {
+	gint			refcnt;
+	bool			destroyed;
+	bool			probe_inflight;
+	GtkWidget		*page_root;
 	struct ms_config	*cfg;
 	ms_sys_ui_notify_fn	notify_cb;
 	void			*user_data;
@@ -329,14 +333,26 @@ static void populate_res_dropdown(struct sys_ui_state *st,
 	gtk_label_set_text(GTK_LABEL(st->out_summary), sum);
 }
 
-static void refresh_display_probe(struct sys_ui_state *st)
+static struct sys_ui_state *sys_ref(struct sys_ui_state *st)
+{
+	if (st)
+		g_atomic_int_inc(&st->refcnt);
+	return st;
+}
+
+static void sys_unref(struct sys_ui_state *st)
+{
+	if (st && g_atomic_int_dec_and_test(&st->refcnt))
+		g_free(st);
+}
+
+static void apply_display_probe_ui(struct sys_ui_state *st)
 {
 	GtkStringList *omodel = gtk_string_list_new(NULL);
 	guint sel = 0;
 	size_t i;
 
 	st->syncing = true;
-	st->out_cnt = ms_sys_probe_outputs(st->outputs, MS_MAX_OUTPUTS);
 	if (st->out_cnt == 0) {
 		gtk_string_list_append(
 			omodel, ms_tr("未处于 Niri 会话（未探测到）",
@@ -371,6 +387,74 @@ static void refresh_display_probe(struct sys_ui_state *st)
 
 	populate_res_dropdown(st, &st->outputs[sel]);
 	st->syncing = false;
+}
+
+struct sys_probe_job {
+	struct sys_ui_state	*st;
+	struct ms_output_info	outputs[MS_MAX_OUTPUTS];
+	size_t			out_cnt;
+	int			hw_bright;
+	bool			detect_hw;
+	bool			has_hw_bright;
+	bool			notify_done;
+};
+
+static gboolean on_sys_probe_done(gpointer data)
+{
+	struct sys_probe_job *j = data;
+	struct sys_ui_state *st = j->st;
+
+	if (st && !st->destroyed) {
+		st->probe_inflight = false;
+		st->out_cnt = j->out_cnt;
+		if (j->out_cnt > 0)
+			memcpy(st->outputs, j->outputs,
+			       j->out_cnt * sizeof(st->outputs[0]));
+		apply_display_probe_ui(st);
+		if (j->has_hw_bright && st->cfg && st->page_root) {
+			st->cfg->disp_brightness = j->hw_bright;
+			ms_sys_ui_sync(st->page_root);
+		}
+		if (j->notify_done)
+			notify_host(st,
+				    "已重新探测 Niri 显示器分辨率与刷新率列表",
+				    false);
+	}
+	sys_unref(st);
+	g_free(j);
+	return G_SOURCE_REMOVE;
+}
+
+static gpointer sys_probe_worker(gpointer data)
+{
+	struct sys_probe_job *j = data;
+	int hw_b = 0;
+
+	j->out_cnt = ms_sys_probe_outputs(j->outputs, MS_MAX_OUTPUTS);
+	if (j->detect_hw && ms_sys_detect_brightness(&hw_b) == 0 &&
+	    hw_b >= 10 && hw_b <= 100) {
+		j->hw_bright = hw_b;
+		j->has_hw_bright = true;
+	}
+	g_idle_add(on_sys_probe_done, j);
+	return NULL;
+}
+
+static void start_sys_probe_async(struct sys_ui_state *st, bool detect_hw,
+				  bool notify_done)
+{
+	struct sys_probe_job *j;
+	GThread *th;
+
+	if (!st || st->destroyed || st->probe_inflight)
+		return;
+	st->probe_inflight = true;
+	j = g_new0(struct sys_probe_job, 1);
+	j->st = sys_ref(st);
+	j->detect_hw = detect_hw;
+	j->notify_done = notify_done;
+	th = g_thread_new("ms-sys-probe", sys_probe_worker, j);
+	g_thread_unref(th);
 }
 
 static void on_out_dd_changed(GObject *o, GParamSpec *ps, gpointer data)
@@ -441,8 +525,7 @@ static void on_reprobe_clicked(GtkButton *btn, gpointer data)
 	struct sys_ui_state *st = data;
 
 	(void)btn;
-	refresh_display_probe(st);
-	notify_host(st, "已重新探测 Niri 显示器分辨率与刷新率列表", false);
+	start_sys_probe_async(st, false, true);
 }
 
 /* ---------- 2. 亮度、护眼色温、色彩、输入与窗口布局回调 ---------- */
@@ -961,8 +1044,14 @@ static void build_input_and_wm_groups(GtkWidget *body, struct sys_ui_state *st)
 
 static void on_sys_page_destroy(GtkWidget *w, gpointer data)
 {
+	struct sys_ui_state *st = data;
+
 	(void)w;
-	g_free(data);
+	if (!st)
+		return;
+	st->destroyed = true;
+	st->page_root = NULL;
+	sys_unref(st);
 }
 
 GtkWidget *ms_sys_ui_create(struct ms_config *cfg,
@@ -973,13 +1062,15 @@ GtkWidget *ms_sys_ui_create(struct ms_config *cfg,
 	GtkWidget *scr = gtk_scrolled_window_new();
 	GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
 
+	st->refcnt = 1;
+	st->page_root = scr;
 	st->cfg = cfg;
 	st->notify_cb = notify_cb;
 	st->user_data = user_data;
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(scr, TRUE);
 	gtk_widget_set_margin_end(body, 6);
 	gtk_widget_set_margin_bottom(body, 8);
@@ -1071,20 +1162,14 @@ void ms_sys_ui_sync(GtkWidget *page)
 void ms_sys_ui_on_enter(GtkWidget *page)
 {
 	struct sys_ui_state *st;
-	int hw_b = 0;
 
 	if (!page)
 		return;
 	st = g_object_get_data(G_OBJECT(page), "sys-ui-state");
-	if (!st)
+	if (!st || st->destroyed)
 		return;
 	if (!st->probed) {
 		st->probed = true;
-		refresh_display_probe(st);
-		if (ms_sys_detect_brightness(&hw_b) == 0 &&
-		    hw_b >= 10 && hw_b <= 100) {
-			st->cfg->disp_brightness = hw_b;
-			ms_sys_ui_sync(page);
-		}
+		start_sys_probe_async(st, true, false);
 	}
 }

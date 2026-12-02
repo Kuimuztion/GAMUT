@@ -357,13 +357,57 @@ static void fill_left_pills(const struct ms_config *cfg,
 	out[n].is_logo = true;
 	++n;
 
-	/* 2. Expressive 工作区组合胶囊 */
-	out[n].bg = p->surface_container_high;
-	out[n].bg_a = cfg->chip_alpha;
-	out[n].radius = (double)cfg->chip_radius;
-	out[n].has_bg = true;
-	out[n].is_ws_group = true;
-	++n;
+	/* 1.5 左上角快捷工具胶囊（通知 / 剪贴板 / 设备） */
+	if (cfg->module_flags &
+	    (MS_MOD_NOTIF | MS_MOD_CLIPBOARD | MS_MOD_DEVICES)) {
+		GString *lt = g_string_new(NULL);
+
+		if (cfg->module_flags & MS_MOD_NOTIF)
+			g_string_append_printf(
+				lt,
+				"<span font_family='Material Icons Round' "
+				"font_size='%dpt'>notifications</span>", ipt);
+		if (cfg->module_flags & MS_MOD_CLIPBOARD)
+			g_string_append_printf(
+				lt,
+				"%s<span font_family='Material Icons Round' "
+				"font_size='%dpt'>content_paste</span>",
+				lt->len ? "  " : "", ipt);
+		if (cfg->module_flags & MS_MOD_DEVICES)
+			g_string_append_printf(
+				lt,
+				"%s<span font_family='Material Icons Round' "
+				"font_size='%dpt'>devices</span>",
+				lt->len ? "  " : "", ipt);
+		snprintf(out[n].markup, sizeof(out[n].markup), "%s", lt->str);
+		g_string_free(lt, TRUE);
+		out[n].bg = p->surface_container_high;
+		out[n].bg_a = cfg->chip_alpha;
+		out[n].fg = p->on_surface;
+		out[n].pad_x = 9.0;
+		out[n].radius = (double)cfg->chip_radius;
+		out[n].has_bg = true;
+		++n;
+	}
+
+	/* 2. 工作区胶囊：按配置显示收缩单胶囊、完整三枚或隐藏 */
+	if (cfg->ws_style == MS_WS_STYLE_COMPACT) {
+		snprintf(out[n].markup, sizeof(out[n].markup), "<b>1/4</b>");
+		out[n].bg = p->primary;
+		out[n].bg_a = 1.0;
+		out[n].fg = p->on_primary;
+		out[n].pad_x = 10.0;
+		out[n].radius = 99.0;
+		out[n].has_bg = true;
+		++n;
+	} else if (cfg->ws_style == MS_WS_STYLE_FULL) {
+		out[n].bg = p->surface_container_high;
+		out[n].bg_a = cfg->chip_alpha;
+		out[n].radius = (double)cfg->chip_radius;
+		out[n].has_bg = true;
+		out[n].is_ws_group = true;
+		++n;
+	}
 
 	/* 3. 可选活动窗口标题 */
 	if (cfg->module_flags & MS_MOD_WINDOW) {
@@ -536,8 +580,9 @@ static void draw_preview_bar(cairo_t *cr, const struct ms_preview *pv,
 	rw = layout_row(right, rcnt, 0.0, gap) + pad_in * 2.0;
 
 	/* 极窄窗口下优先隐藏左侧窗口标题，杜绝三岛相互重叠 */
-	if (lcnt == 3 && ms + lw + cw + rw + 20.0 > (double)w) {
-		lcnt = 2;
+	if (lcnt >= 3 && (cfg->module_flags & MS_MOD_WINDOW) &&
+	    ms + lw + cw + rw + 20.0 > (double)w) {
+		--lcnt;
 		lw = layout_row(left, lcnt, ms + pad_in, gap) + pad_in * 2.0;
 	}
 

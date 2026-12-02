@@ -56,6 +56,38 @@ void ms_dock_apply_reload(struct ms_dock_handle *h,
 			  const struct ms_palette *pal);
 
 /*
+ * ms_dock_refresh_icons - 异步重建任务栏应用图标映射并清空旧纹理缓存
+ * @h: ms_dock_attach 返回的句柄，可为 NULL
+ *
+ * 用于用户在设置中手动调整、生成或还原应用图标后，立即让底部任务栏同步新图标。
+ *
+ * 返回值: 无。
+ * 线程安全: 否（须在主线程调用）。
+ */
+void ms_dock_refresh_icons(struct ms_dock_handle *h);
+
+/*
+ * ms_dock_toggle_visible - 切换底部任务栏临时呼出与收回（供 Win 键与 IPC 使用）
+ * @h: ms_dock_attach 返回的句柄，可为 NULL
+ *
+ * 仅在任务栏启用且处于自动收起或永远隐藏模式时生效；常驻或已关闭状态忽略。
+ *
+ * 返回值: 无。
+ * 线程安全: 否（须在主线程调用）。
+ */
+void ms_dock_toggle_visible(struct ms_dock_handle *h);
+
+/*
+ * ms_dock_try_toggle_daemon - 在 GTK 初始化前向常驻壳层发送任务栏呼出/收回指令
+ *
+ * 通过 Unix Socket IPC "dock:toggle" 毫秒级投递至 --shell-daemon。
+ *
+ * 返回值: true 已成功投递给常驻守护进程；false 表示守护未运行。
+ * 线程安全: 是。
+ */
+bool ms_dock_try_toggle_daemon(void);
+
+/*
  * ms_dock_detach - 关闭并释放嵌入式任务栏全部资源与后台线程
  * @h: ms_dock_attach 返回的句柄，可为 NULL
  *

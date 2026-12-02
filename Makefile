@@ -23,11 +23,11 @@ PROTO_HDRS := $(GAMMA_HDR) $(SHOT_HDR) $(ICON_HDR)
 CORE_SRCS := src/config.c src/i18n.c src/palette.c src/render.c src/icons.c \
 	src/icon_watch.c src/niri_ws.c src/thumbs.c src/sys_ctrl.c \
 	src/default_apps.c src/shot_core.c src/dock_model.c src/shell_ipc.c \
-	src/keybinds.c
+	src/keybinds.c src/panel_core.c src/win_key.c
 UI_SRCS := src/theme_css.c src/preview.c src/icon_ui.c src/sys_ui.c \
 	src/default_apps_ui.c src/keybinds_ui.c src/dev_ui.c src/calendar.c \
-	src/launcher.c src/dock.c src/shell_daemon.c src/screenshot.c \
-	src/app.c src/main.c
+	src/launcher.c src/dock.c src/quick_panel.c src/shell_daemon.c \
+	src/screenshot.c src/app.c src/main.c
 ALL_SRCS := $(CORE_SRCS) $(UI_SRCS)
 TEST_SRCS := $(CORE_SRCS) tests/test_core.c
 

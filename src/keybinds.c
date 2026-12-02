@@ -55,13 +55,7 @@ static const char *const niri_action_prefixes[] = {
 
 static void resolve_self_bin(char *buf, size_t cap)
 {
-	ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
-
-	if (n > 0 && (size_t)n < cap) {
-		buf[n] = '\0';
-		return;
-	}
-	snprintf(buf, cap, "%s", MS_APP_NAME);
+	ms_self_exe_path(buf, cap, true);
 }
 
 void ms_keybind_list_init(struct ms_keybind_list *list)

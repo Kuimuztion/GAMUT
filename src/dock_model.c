@@ -648,3 +648,425 @@ double ms_dock_anim_step(double cur, double target, double dt_sec,
 		return target;
 	return next;
 }
+
+bool ms_dock_should_skip_window(const char *app_id, const char *title)
+{
+	const char *aid = app_id ? app_id : "";
+	const char *ttl = title ? title : "";
+
+	if (aid[0] == '\0' && ttl[0] == '\0')
+		return true;
+	if (g_ascii_strcasecmp(aid, "plasmashell") == 0 ||
+	    g_ascii_strcasecmp(aid, "xwaylandvideobridge") == 0 ||
+	    g_ascii_strcasecmp(aid, "fcitx") == 0 ||
+	    g_ascii_strcasecmp(aid, "fcitx5") == 0 ||
+	    g_ascii_strcasecmp(aid, "ibus-ui-gtk3") == 0 ||
+	    g_ascii_strcasecmp(aid, "krunner") == 0 ||
+	    g_ascii_strcasecmp(aid, "ksplashqml") == 0 ||
+	    g_ascii_strcasecmp(aid, "waybar") == 0 ||
+	    g_ascii_strcasecmp(aid, MS_APP_ID ".dock") == 0 ||
+	    strstr(aid, "material-shell.dock") != NULL ||
+	    strcmp(ttl, "Material Shell 任务栏") == 0)
+		return true;
+	return false;
+}
+
+static const char *skip_ws(const char *p)
+{
+	while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+		++p;
+	return p;
+}
+
+static const char *find_matching_delim(const char *start, char open_c,
+				       char close_c)
+{
+	const char *p = start;
+	int depth = 0;
+	bool in_str = false;
+
+	if (!p || *p != open_c)
+		return NULL;
+	for (; *p; ++p) {
+		if (in_str) {
+			if (*p == '\\' && p[1] != '\0')
+				++p;
+			else if (*p == '"')
+				in_str = false;
+			continue;
+		}
+		if (*p == '"') {
+			in_str = true;
+		} else if (*p == open_c) {
+			++depth;
+		} else if (*p == close_c) {
+			--depth;
+			if (depth == 0)
+				return p;
+		}
+	}
+	return NULL;
+}
+
+static const char *find_json_obj_val(const char *obj, const char *end,
+				     const char *key)
+{
+	size_t klen = strlen(key);
+	const char *p = obj;
+	int depth = 0;
+
+	if (!obj || !end || *obj != '{')
+		return NULL;
+	while (p <= end) {
+		if (*p == '{' || *p == '[') {
+			++depth;
+			++p;
+			continue;
+		}
+		if (*p == '}' || *p == ']') {
+			--depth;
+			++p;
+			continue;
+		}
+		if (*p != '"') {
+			++p;
+			continue;
+		}
+		if (depth == 1) {
+			const char *ks = p + 1;
+			const char *ke = ks;
+
+			while (ke <= end && *ke != '"') {
+				if (*ke == '\\' && ke < end)
+					++ke;
+				++ke;
+			}
+			if (ke > end)
+				return NULL;
+			p = skip_ws(ke + 1);
+			if (p <= end && *p == ':') {
+				if ((size_t)(ke - ks) == klen &&
+				    memcmp(ks, key, klen) == 0)
+					return skip_ws(p + 1);
+				++p;
+			}
+			continue;
+		}
+		++p;
+		while (p <= end && *p != '"') {
+			if (*p == '\\' && p < end)
+				++p;
+			++p;
+		}
+		if (p <= end)
+			++p;
+	}
+	return NULL;
+}
+
+static bool parse_json_str_val(const char *val, const char *end,
+			       char *buf, size_t cap)
+{
+	size_t i = 0;
+	const char *p = val;
+
+	if (!buf || cap == 0)
+		return false;
+	buf[0] = '\0';
+	if (!p || p > end || *p != '"')
+		return false;
+	++p;
+	while (p <= end && *p != '"' && i + 1 < cap) {
+		if (*p == '\\' && p < end) {
+			++p;
+			if (*p == 'n' || *p == 'r' || *p == 't') {
+				buf[i++] = ' ';
+				++p;
+				continue;
+			}
+		}
+		buf[i++] = *p++;
+	}
+	buf[i] = '\0';
+	return true;
+}
+
+static bool parse_niri_win_obj(const char *obj, const char *end,
+			       struct ms_dock_win *w)
+{
+	const char *v;
+	char *num_end = NULL;
+	long long idv;
+
+	memset(w, 0, sizeof(*w));
+	v = find_json_obj_val(obj, end, "id");
+	if (!v || v > end)
+		return false;
+	idv = strtoll(v, &num_end, 10);
+	if (num_end == v)
+		return false;
+	snprintf(w->id, sizeof(w->id), "%lld", idv);
+
+	v = find_json_obj_val(obj, end, "app_id");
+	if (v)
+		parse_json_str_val(v, end, w->app_id, sizeof(w->app_id));
+	v = find_json_obj_val(obj, end, "title");
+	if (v)
+		parse_json_str_val(v, end, w->title, sizeof(w->title));
+	v = find_json_obj_val(obj, end, "is_focused");
+	if (v && (size_t)(end - v + 1) >= 4)
+		w->focused = strncmp(v, "true", 4) == 0;
+	return true;
+}
+
+static const char *locate_niri_windows_array(const char *json)
+{
+	const char *p = skip_ws(json);
+	const char *end;
+	const char *v;
+
+	if (!p || *p == '\0')
+		return NULL;
+	if (*p == '[')
+		return p;
+	if (*p != '{')
+		return NULL;
+	end = find_matching_delim(p, '{', '}');
+	if (!end)
+		return NULL;
+
+	v = find_json_obj_val(p, end, "WindowsChanged");
+	if (!v)
+		v = find_json_obj_val(p, end, "Ok");
+	if (v && *v == '{') {
+		const char *vend = find_matching_delim(v, '{', '}');
+		const char *arr;
+
+		if (!vend)
+			return NULL;
+		arr = find_json_obj_val(v, vend, "windows");
+		if (!arr)
+			arr = find_json_obj_val(v, vend, "Windows");
+		if (arr && *arr == '[')
+			return arr;
+	}
+	return NULL;
+}
+
+int ms_dock_niri_parse_windows(const char *json, struct ms_dock_win **wins_out,
+			       size_t *count_out)
+{
+	const char *arr;
+	const char *arr_end;
+	const char *p;
+	struct ms_dock_win *res = NULL;
+	size_t cnt = 0;
+	size_t cap = 0;
+
+	if (!wins_out || !count_out)
+		return -EINVAL;
+	*wins_out = NULL;
+	*count_out = 0;
+	if (!json)
+		return 0;
+
+	arr = locate_niri_windows_array(json);
+	if (!arr)
+		return 0;
+	arr_end = find_matching_delim(arr, '[', ']');
+	if (!arr_end)
+		return 0;
+
+	p = arr + 1;
+	while (p < arr_end) {
+		const char *obj = strchr(p, '{');
+		const char *end;
+		struct ms_dock_win w;
+
+		if (!obj || obj >= arr_end)
+			break;
+		end = find_matching_delim(obj, '{', '}');
+		if (!end || end > arr_end)
+			break;
+		p = end + 1;
+
+		if (!parse_niri_win_obj(obj, end, &w))
+			continue;
+		if (ms_dock_should_skip_window(w.app_id, w.title))
+			continue;
+		if (w.title[0] == '\0')
+			snprintf(w.title, sizeof(w.title), "%s", w.app_id);
+		if (cnt >= cap) {
+			size_t ncap = cap == 0 ? 16 : cap * 2;
+			struct ms_dock_win *nb;
+
+			nb = realloc(res, ncap * sizeof(*nb));
+			if (!nb) {
+				free(res);
+				return -ENOMEM;
+			}
+			res = nb;
+			cap = ncap;
+		}
+		res[cnt++] = w;
+	}
+	*wins_out = res;
+	*count_out = cnt;
+	return 0;
+}
+
+static bool remove_win_by_id(struct ms_dock_win **wins, size_t *count,
+			     const char *id)
+{
+	size_t i;
+
+	for (i = 0; i < *count; ++i) {
+		if (strcmp((*wins)[i].id, id) != 0)
+			continue;
+		if (i + 1 < *count) {
+			memmove(&(*wins)[i], &(*wins)[i + 1],
+				(*count - i - 1) * sizeof(**wins));
+		}
+		--(*count);
+		return true;
+	}
+	return false;
+}
+
+static bool apply_win_opened_or_changed(const char *obj, const char *end,
+					struct ms_dock_win **wins,
+					size_t *count)
+{
+	const char *wobj = find_json_obj_val(obj, end, "window");
+	const char *wend;
+	struct ms_dock_win w;
+	size_t i;
+
+	if (!wobj || *wobj != '{')
+		return false;
+	wend = find_matching_delim(wobj, '{', '}');
+	if (!wend || wend > end)
+		return false;
+	if (!parse_niri_win_obj(wobj, wend, &w))
+		return false;
+	if (ms_dock_should_skip_window(w.app_id, w.title))
+		return remove_win_by_id(wins, count, w.id);
+	if (w.title[0] == '\0')
+		snprintf(w.title, sizeof(w.title), "%s", w.app_id);
+
+	if (w.focused) {
+		for (i = 0; i < *count; ++i)
+			(*wins)[i].focused = false;
+	}
+	for (i = 0; i < *count; ++i) {
+		if (strcmp((*wins)[i].id, w.id) == 0) {
+			(*wins)[i] = w;
+			return true;
+		}
+	}
+	{
+		struct ms_dock_win *nb;
+
+		nb = realloc(*wins, (*count + 1) * sizeof(*nb));
+		if (!nb)
+			return false;
+		*wins = nb;
+		(*wins)[(*count)++] = w;
+	}
+	return true;
+}
+
+static bool apply_win_closed(const char *obj, const char *end,
+			     struct ms_dock_win **wins, size_t *count)
+{
+	const char *v = find_json_obj_val(obj, end, "id");
+	char *num_end = NULL;
+	long long idv;
+	char id_s[MS_DOCK_ID_MAX];
+
+	if (!v || v > end)
+		return false;
+	idv = strtoll(v, &num_end, 10);
+	if (num_end == v)
+		return false;
+	snprintf(id_s, sizeof(id_s), "%lld", idv);
+	return remove_win_by_id(wins, count, id_s);
+}
+
+static bool apply_win_focus_changed(const char *obj, const char *end,
+				    struct ms_dock_win *wins, size_t count)
+{
+	const char *v = find_json_obj_val(obj, end, "id");
+	char id_s[MS_DOCK_ID_MAX] = "";
+	bool has_id = false;
+	bool changed = false;
+	size_t i;
+
+	if (!v || v > end)
+		return false;
+	if (strncmp(v, "null", 4) != 0) {
+		char *num_end = NULL;
+		long long idv = strtoll(v, &num_end, 10);
+
+		if (num_end == v)
+			return false;
+		snprintf(id_s, sizeof(id_s), "%lld", idv);
+		has_id = true;
+	}
+	for (i = 0; i < count; ++i) {
+		bool want = has_id && strcmp(wins[i].id, id_s) == 0;
+
+		if (wins[i].focused != want) {
+			wins[i].focused = want;
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+bool ms_dock_niri_apply_event(const char *line, struct ms_dock_win **wins,
+			      size_t *count)
+{
+	const char *p = skip_ws(line);
+	const char *end;
+	const char *v;
+
+	if (!p || !wins || !count || *p != '{')
+		return false;
+	end = find_matching_delim(p, '{', '}');
+	if (!end)
+		return false;
+
+	if (find_json_obj_val(p, end, "WindowsChanged") != NULL) {
+		struct ms_dock_win *fresh = NULL;
+		size_t n = 0;
+
+		if (ms_dock_niri_parse_windows(p, &fresh, &n) != 0)
+			return false;
+		free(*wins);
+		*wins = fresh;
+		*count = n;
+		return true;
+	}
+	v = find_json_obj_val(p, end, "WindowOpenedOrChanged");
+	if (v && *v == '{') {
+		const char *vend = find_matching_delim(v, '{', '}');
+
+		return vend ? apply_win_opened_or_changed(v, vend, wins,
+							  count) : false;
+	}
+	v = find_json_obj_val(p, end, "WindowClosed");
+	if (v && *v == '{') {
+		const char *vend = find_matching_delim(v, '{', '}');
+
+		return vend ? apply_win_closed(v, vend, wins, count) : false;
+	}
+	v = find_json_obj_val(p, end, "WindowFocusChanged");
+	if (v && *v == '{') {
+		const char *vend = find_matching_delim(v, '{', '}');
+
+		return vend ? apply_win_focus_changed(v, vend, *wins,
+						      *count) : false;
+	}
+	return false;
+}

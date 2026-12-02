@@ -275,6 +275,8 @@ static void append_css_bar_shell(GString *out, const struct ms_config *cfg)
 static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 {
 	int half_gap = cfg->module_gap / 2;
+	const char *ws_pad = cfg->ws_style == MS_WS_STYLE_COMPACT ?
+			     "2px 3px" : "2px 5px";
 
 	if (half_gap < 2)
 		half_gap = 2;
@@ -284,7 +286,7 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"#ws-preview {\n"
 		"  background-color: @ms_chip_bg;\n"
 		"  border-radius: %dpx;\n"
-		"  padding: 2px 5px;\n"
+		"  padding: %s;\n"
 		"  margin: 0 %dpx;\n"
 		"}\n\n"
 		"#workspaces button,\n"
@@ -296,6 +298,7 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"  padding: 0 7px;\n"
 		"  margin: 2px 3px;\n"
 		"  font-weight: 700;\n"
+		"  font-feature-settings: \"tnum\";\n"
 		"  transition: all 180ms cubic-bezier(0.2, 0.0, 0.0, 1.0);\n"
 		"}\n\n"
 		"#workspaces button:hover,\n"
@@ -306,12 +309,19 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"}\n\n"
 		"#workspaces button.active,\n"
 		"#workspaces button.focused,\n"
+		"#custom-ws-compact,\n"
 		"#custom-ws1.active, #custom-ws2.active,\n"
 		"#custom-ws3.active, #custom-ws4.active {\n"
 		"  background-color: @ms_primary;\n"
 		"  color: @ms_on_primary;\n"
+		"  border-radius: 999px;\n"
 		"  min-width: 30px;\n"
 		"  padding: 0 12px;\n"
+		"  font-weight: 700;\n"
+		"  font-feature-settings: \"tnum\";\n"
+		"}\n\n"
+		"#custom-ws-compact {\n"
+		"  margin: 0 %dpx;\n"
 		"}\n\n"
 		"#workspaces button.empty {\n"
 		"  opacity: 0.72;\n"
@@ -320,7 +330,7 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"  background-color: @ms_error;\n"
 		"  color: @ms_on_error;\n"
 		"}\n\n",
-		cfg->chip_radius, half_gap);
+		cfg->chip_radius, ws_pad, half_gap, half_gap);
 }
 
 static void append_css_modules(GString *out, const struct ms_config *cfg)
@@ -395,11 +405,27 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  color: @ms_on_tertiary;\n"
 		"}\n\n"
 		"#metrics,\n"
-		"#qs {\n"
+		"#qs,\n"
+		"#left-tools {\n"
 		"  background-color: @ms_chip_bg;\n"
 		"  border-radius: %dpx;\n"
 		"  padding: 0 4px;\n"
 		"  margin: 0 %dpx;\n"
+		"}\n\n"
+		"#custom-notif, #custom-clipboard, #custom-devices {\n"
+		"  background-color: transparent;\n"
+		"  color: @ms_on_surface;\n"
+		"  border-radius: 999px;\n"
+		"  min-width: 24px;\n"
+		"  padding: 0 6px;\n"
+		"  margin: 2px 1px;\n"
+		"  transition: all 160ms ease;\n"
+		"}\n"
+		"#custom-notif:hover,\n"
+		"#custom-clipboard:hover,\n"
+		"#custom-devices:hover {\n"
+		"  background-color: @ms_primary_chip;\n"
+		"  color: @ms_on_primary_container;\n"
 		"}\n\n"
 		"#cpu, #memory, #network, #pulseaudio, #battery {\n"
 		"  background-color: transparent;\n"
@@ -540,13 +566,92 @@ static void append_json_left_center(GString *out, const struct ms_config *cfg,
 		"  },\n",
 		bin_path);
 
-	if (use_niri) {
+	{
+		bool first_lt = true;
+
 		g_string_append(out,
-			"  \"niri/workspaces\": {\n"
-			"    \"format\": \"{index}\",\n"
+			"  \"group/left-tools\": {\n"
+			"    \"orientation\": \"horizontal\",\n"
+			"    \"modules\": [");
+		if (cfg->module_flags & MS_MOD_NOTIF)
+			append_mod_list_item(out, &first_lt, "custom/notif");
+		if (cfg->module_flags & MS_MOD_CLIPBOARD)
+			append_mod_list_item(out, &first_lt,
+					     "custom/clipboard");
+		if (cfg->module_flags & MS_MOD_DEVICES)
+			append_mod_list_item(out, &first_lt, "custom/devices");
+		g_string_append(out, "]\n  },\n");
+
+		g_string_truncate(ico, 0);
+		json_icon(ico, "notifications", cfg->icon_size - 1);
+		g_string_append_printf(out,
+			"  \"custom/notif\": {\n"
+			"    \"format\": \"%s\",\n"
 			"    \"tooltip\": false,\n"
-			"    \"disable-click\": false\n"
-			"  },\n"
+			"    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME"
+			"/.cache}/material-shell/shell-daemon.pid\\\"; "
+			"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+			"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+			"2>/dev/null && kill -RTMIN+1 \\\"$p\\\" 2>/dev/null "
+			"|| '%s' --notifications\"\n"
+			"  },\n",
+			ico->str, bin_path);
+
+		g_string_truncate(ico, 0);
+		json_icon(ico, "content_paste", cfg->icon_size - 1);
+		g_string_append_printf(out,
+			"  \"custom/clipboard\": {\n"
+			"    \"format\": \"%s\",\n"
+			"    \"tooltip\": false,\n"
+			"    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME"
+			"/.cache}/material-shell/shell-daemon.pid\\\"; "
+			"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+			"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+			"2>/dev/null && kill -RTMIN+2 \\\"$p\\\" 2>/dev/null "
+			"|| '%s' --clipboard\"\n"
+			"  },\n",
+			ico->str, bin_path);
+
+		g_string_truncate(ico, 0);
+		json_icon(ico, "devices", cfg->icon_size - 1);
+		g_string_append_printf(out,
+			"  \"custom/devices\": {\n"
+			"    \"format\": \"%s\",\n"
+			"    \"tooltip\": false,\n"
+			"    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME"
+			"/.cache}/material-shell/shell-daemon.pid\\\"; "
+			"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+			"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+			"2>/dev/null && kill -RTMIN+3 \\\"$p\\\" 2>/dev/null "
+			"|| '%s' --devices\"\n"
+			"  },\n",
+			ico->str, bin_path);
+	}
+
+	if (use_niri) {
+		if (cfg->ws_style == MS_WS_STYLE_COMPACT) {
+			g_string_append(out,
+				"  \"niri/workspaces\": {\n"
+				"    \"format\": \"{index}/{total}\",\n"
+				"    \"current-only\": true,\n"
+				"    \"tooltip\": false,\n"
+				"    \"disable-click\": true,\n"
+				"    \"on-click\": "
+				"\"niri msg action toggle-overview\",\n"
+				"    \"on-scroll-up\": "
+				"\"niri msg action focus-workspace-up\",\n"
+				"    \"on-scroll-down\": "
+				"\"niri msg action focus-workspace-down\"\n"
+				"  },\n");
+		} else if (cfg->ws_style == MS_WS_STYLE_FULL) {
+			g_string_append(out,
+				"  \"niri/workspaces\": {\n"
+				"    \"format\": \"{index}\",\n"
+				"    \"tooltip\": false,\n"
+				"    \"disable-click\": false\n"
+				"  },\n");
+		}
+		g_string_append(out,
 			"  \"niri/window\": {\n"
 			"    \"format\": \"{title}\",\n"
 			"    \"max-length\": 36,\n"
@@ -560,7 +665,25 @@ static void append_json_left_center(GString *out, const struct ms_config *cfg,
 		char *cache_dir = g_path_get_dirname(cache_file);
 
 		g_mkdir_with_parents(cache_dir, 0755);
-		append_preview_ws_defs(out, cache_file);
+		if (cfg->ws_style == MS_WS_STYLE_COMPACT) {
+			g_string_append_printf(out,
+				"  \"custom/ws-compact\": {\n"
+				"    \"exec\": \"ws=$(cat '%s' 2>/dev/null "
+				"|| echo 1); printf '{\\\"text\\\":\\\"%%s/4"
+				"\\\"}' \\\"$ws\\\"\",\n"
+				"    \"return-type\": \"json\",\n"
+				"    \"interval\": \"once\",\n"
+				"    \"signal\": 8,\n"
+				"    \"on-click\": \"ws=$(cat '%s' "
+				"2>/dev/null || echo 1); "
+				"n=$((ws %% 4 + 1)); printf '%%d' \\\"$n\\\" "
+				"> '%s' && pkill -RTMIN+8 waybar\",\n"
+				"    \"tooltip\": false\n"
+				"  },\n",
+				cache_file, cache_file, cache_file);
+		} else if (cfg->ws_style == MS_WS_STYLE_FULL) {
+			append_preview_ws_defs(out, cache_file);
+		}
 		g_string_append(out,
 			"  \"custom/preview-win\": {\n"
 			"    \"format\": \"Material Shell (Plasma 预览)\",\n"
@@ -712,15 +835,7 @@ static void append_json_right_modules(GString *out,
 
 static void resolve_self_binary(char *buf, size_t cap)
 {
-	ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
-
-	if (n > 0) {
-		buf[n] = '\0';
-		/* 单元测试二进制不作为点击命令写入配置 */
-		if (!strstr(buf, "test_core"))
-			return;
-	}
-	snprintf(buf, cap, "%s", MS_APP_NAME);
+	ms_self_exe_path(buf, cap, true);
 }
 
 static void build_config_jsonc(GString *out, const struct ms_config *cfg)
@@ -749,8 +864,20 @@ static void build_config_jsonc(GString *out, const struct ms_config *cfg)
 	g_string_append(out, "  \"modules-left\": [");
 	first = true;
 	append_mod_list_item(out, &first, "custom/launcher");
-	append_mod_list_item(out, &first,
-			     use_niri ? "niri/workspaces" : "group/ws-preview");
+	if (cfg->module_flags &
+	    (MS_MOD_NOTIF | MS_MOD_CLIPBOARD | MS_MOD_DEVICES))
+		append_mod_list_item(out, &first, "group/left-tools");
+	if (cfg->ws_style != MS_WS_STYLE_HIDDEN) {
+		const char *ws_mod;
+
+		if (use_niri)
+			ws_mod = "niri/workspaces";
+		else if (cfg->ws_style == MS_WS_STYLE_COMPACT)
+			ws_mod = "custom/ws-compact";
+		else
+			ws_mod = "group/ws-preview";
+		append_mod_list_item(out, &first, ws_mod);
+	}
 	if (cfg->module_flags & MS_MOD_WINDOW)
 		append_mod_list_item(out, &first,
 				     use_niri ? "niri/window" :
@@ -906,6 +1033,7 @@ static void build_mako_config(GString *out, const struct ms_config *cfg,
 		"icons=1\n"
 		"max-icon-size=44\n"
 		"max-visible=4\n"
+		"max-history=50\n"
 		"default-timeout=%d\n"
 		"ignore-timeout=1\n"
 		"invisible=%d\n"
@@ -914,6 +1042,8 @@ static void build_mako_config(GString *out, const struct ms_config *cfg,
 		"border-color=#%02x%02x%02x%02x\n"
 		"progress-color=over #%02x%02x%02xff\n"
 		"format=<b>%%s</b>\\n%%b\n\n"
+		"[mode=do-not-disturb]\n"
+		"invisible=1\n\n"
 		"[urgency=high]\n"
 		"background-color=#%02x%02x%02xee\n"
 		"text-color=#%02x%02x%02xff\n"
@@ -1053,7 +1183,7 @@ static void build_niri_kdl(GString *out, const struct ms_config *cfg,
 	g_string_append_printf(out,
 		"\nlayer-rule {\n"
 		"  match namespace=\"^material-shell-"
-		"(calendar|launcher|dock)$\"\n"
+		"(calendar|launcher|dock|panel)$\"\n"
 		"  geometry-corner-radius 28\n"
 		"  background-effect {\n"
 		"    blur %s\n"

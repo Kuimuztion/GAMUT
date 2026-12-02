@@ -6,6 +6,7 @@
 #include <gio/gio.h>
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <linux/input-event-codes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,11 +25,13 @@
 #include "../src/keybinds.h"
 #include "../src/niri_ws.h"
 #include "../src/palette.h"
+#include "../src/panel_core.h"
 #include "../src/render.h"
 #include "../src/shell_ipc.h"
 #include "../src/shot_core.h"
 #include "../src/sys_ctrl.h"
 #include "../src/thumbs.h"
+#include "../src/win_key.h"
 
 /* 生成测试用确定性 PNG（含双主色渐变与高对比点缀，无随机源） */
 static int make_test_png(const char *path, uint8_t r1, uint8_t g1, uint8_t b1,
@@ -231,7 +234,7 @@ static void test_render_outputs(const char *tmp_dir)
 	g_clear_pointer(&txt, g_free);
 
 	assert(g_file_get_contents(p_json, &txt, NULL, NULL));
-	assert(strstr(txt, "\"group/ws-preview\"") != NULL);
+	assert(strstr(txt, "\"custom/ws-compact\"") != NULL);
 	assert(strstr(txt, "\"custom/material-shell\"") != NULL);
 	assert(strstr(txt, "--launcher") != NULL);
 	assert(strstr(txt, "\"pulseaudio#mic\"") != NULL);
@@ -266,9 +269,13 @@ static void test_render_outputs(const char *tmp_dir)
 
 	assert(g_file_get_contents(p_json, &txt, NULL, NULL));
 	assert(strstr(txt, "\"niri/workspaces\"") != NULL);
-	/* 默认不把聚焦窗口标题放入 modules-left */
+	/* 默认含启动器右侧工具胶囊，且不把聚焦窗口标题放入 modules-left */
 	assert(strstr(txt, "\"modules-left\": [\"custom/launcher\", "
-			   "\"niri/workspaces\"]") != NULL);
+			   "\"group/left-tools\", \"niri/workspaces\"]") !=
+	       NULL);
+	assert(strstr(txt, "\"custom/notif\"") != NULL);
+	assert(strstr(txt, "\"custom/clipboard\"") != NULL);
+	assert(strstr(txt, "\"custom/devices\"") != NULL);
 	g_clear_pointer(&txt, g_free);
 
 	assert(g_file_get_contents(p_dock, &txt, NULL, NULL));
@@ -284,7 +291,8 @@ static void test_render_outputs(const char *tmp_dir)
 	assert(strstr(txt, "background-effect") != NULL);
 	assert(strstr(txt, "blur true") != NULL);
 	assert(strstr(txt, "binds {") == NULL);
-	assert(strstr(txt, "material-shell-(calendar|launcher|dock)") != NULL);
+	assert(strstr(txt, "material-shell-(calendar|launcher|dock|panel)") !=
+	       NULL);
 	assert(strstr(txt, "place-within-backdrop true") != NULL);
 	assert(strstr(txt, "draw-border-with-background false") != NULL);
 	assert(strstr(txt, "repeat-delay 140") != NULL);
@@ -292,9 +300,11 @@ static void test_render_outputs(const char *tmp_dir)
 	assert(strstr(txt, "mode \"1920x1080@75.000\"") != NULL);
 	g_clear_pointer(&txt, g_free);
 
-	/* mako 通知配置：圆角、3 秒自动消失、Material 3 动态配色 */
+	/* mako 通知配置：圆角、历史留存、勿扰模式与 Material 3 动态配色 */
 	assert(g_file_get_contents(p_mako, &txt, NULL, NULL));
 	assert(strstr(txt, "default-timeout=3000") != NULL);
+	assert(strstr(txt, "max-history=50") != NULL);
+	assert(strstr(txt, "[mode=do-not-disturb]") != NULL);
 	assert(strstr(txt, "ignore-timeout=1") != NULL);
 	assert(strstr(txt, "border-radius=20") != NULL);
 	assert(strstr(txt, "[urgency=high]") != NULL);
@@ -873,6 +883,22 @@ static void run_isolated_defapp_child(const char *tmp_dir)
 	assert(list.items[list.active_idx].is_custom);
 	ms_defapp_list_destroy(&list);
 
+	/* 批量一次扫描 7 类默认应用应与单类扫描一致 */
+	{
+		struct ms_defapp_list all[MS_DEFAPP_COUNT];
+		int c;
+
+		for (c = 0; c < MS_DEFAPP_COUNT; ++c)
+			ms_defapp_list_init(&all[c]);
+		assert(ms_defapp_scan_all(all) == 0);
+		assert(all[MS_DEFAPP_DOCUMENT].active_idx >= 0);
+		assert(strcmp(all[MS_DEFAPP_DOCUMENT].items[
+				      all[MS_DEFAPP_DOCUMENT].active_idx]
+				      .desktop_id, out_id) == 0);
+		for (c = 0; c < MS_DEFAPP_COUNT; ++c)
+			ms_defapp_list_destroy(&all[c]);
+	}
+
 	/* 2. 通过「其他」导入外部 .desktop 设为默认文件管理器并同步门户 */
 	assert(g_file_set_contents(fm_desk,
 		"[Desktop Entry]\nType=Application\nName=Test Nautilus\n"
@@ -1371,6 +1397,634 @@ static void test_keybinds_engine(const char *tmp_dir)
 	g_free(kdl);
 }
 
+static void test_workspace_display_styles(const char *tmp_dir)
+{
+	struct ms_config cfg;
+	struct ms_config loaded;
+	struct ms_palette pal;
+	char *ini = g_build_filename(tmp_dir, "ws-style.ini", NULL);
+	char *out_dir = g_build_filename(tmp_dir, "ws-style-out", NULL);
+	char *jpath = g_build_filename(out_dir, "waybar",
+				       "config.jsonc", NULL);
+	char *txt = NULL;
+
+	/* 1. 默认收缩胶囊 + Niri current-only 输出校验 */
+	ms_config_defaults(&cfg);
+	assert(cfg.ws_style == MS_WS_STYLE_COMPACT);
+	cfg.ws_mode = MS_WS_NIRI;
+	ms_palette_generate(&cfg, &pal);
+	assert(ms_render_all_to(out_dir, &cfg, &pal) == 0);
+	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
+	assert(strstr(txt, "\"niri/workspaces\"") != NULL);
+	assert(strstr(txt, "\"current-only\": true") != NULL);
+	assert(strstr(txt, "\"format\": \"{index}/{total}\"") != NULL);
+	g_free(txt);
+	txt = NULL;
+
+	/* 2. 完整列表模式持久化与输出校验（含 Preview 完整工作区组） */
+	cfg.ws_style = MS_WS_STYLE_FULL;
+	assert(ms_config_save_to(ini, &cfg) == 0);
+	assert(ms_config_load_from(ini, &loaded) == 0);
+	assert(loaded.ws_style == MS_WS_STYLE_FULL);
+	assert(ms_render_all_to(out_dir, &loaded, &pal) == 0);
+	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
+	assert(strstr(txt, "\"niri/workspaces\"") != NULL);
+	assert(strstr(txt, "\"current-only\": true") == NULL);
+	g_free(txt);
+	txt = NULL;
+
+	loaded.ws_mode = MS_WS_PREVIEW;
+	assert(ms_render_all_to(out_dir, &loaded, &pal) == 0);
+	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
+	assert(strstr(txt, "\"group/ws-preview\"") != NULL);
+	g_free(txt);
+	txt = NULL;
+	loaded.ws_mode = MS_WS_NIRI;
+
+	/* 3. 不显示模式持久化与彻底隐藏校验 */
+	cfg.ws_style = MS_WS_STYLE_HIDDEN;
+	assert(ms_config_save_to(ini, &cfg) == 0);
+	assert(ms_config_load_from(ini, &loaded) == 0);
+	assert(loaded.ws_style == MS_WS_STYLE_HIDDEN);
+	assert(ms_render_all_to(out_dir, &loaded, &pal) == 0);
+	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
+	assert(strstr(txt, "\"niri/workspaces\"") == NULL);
+	assert(strstr(txt, "\"custom/ws-compact\"") == NULL);
+	assert(strstr(txt, "\"group/ws-preview\"") == NULL);
+	g_free(txt);
+
+	/* 4. 越界值钳位回安全默认 */
+	cfg.ws_style = (enum ms_ws_style)99;
+	ms_config_clamp(&cfg);
+	assert(cfg.ws_style == MS_WS_STYLE_COMPACT);
+
+	g_free(jpath);
+	g_free(out_dir);
+	g_free(ini);
+}
+
+static void test_niri_dock_event_stream(void)
+{
+	struct ms_dock_win *wins = NULL;
+	size_t n = 0;
+	const char *reply =
+		"{\"Ok\":{\"Windows\":["
+		"{\"id\":10,\"title\":\"\\\"is_focused\\\":true {docs}\","
+		"\"app_id\":\"kitty\",\"is_focused\":false,"
+		"\"layout\":{\"tile_size\":[800,600]}},"
+		"{\"id\":11,\"title\":\"Waybar\",\"app_id\":\"waybar\","
+		"\"is_focused\":false},"
+		"{\"id\":12,\"title\":\"\",\"app_id\":\"firefox\","
+		"\"is_focused\":true}"
+		"]}}";
+	const char *ev_init =
+		"{\"WindowsChanged\":{\"windows\":["
+		"{\"id\":100,\"title\":\"~\",\"app_id\":\"kitty\","
+		"\"is_focused\":true,\"layout\":{\"pos\":[1,1]}}"
+		"]}}";
+	const char *ev_open_notitle =
+		"{\"WindowOpenedOrChanged\":{\"window\":{"
+		"\"id\":101,\"title\":\"\",\"app_id\":\"code\","
+		"\"is_focused\":true}}}";
+	const char *ev_open_empty =
+		"{\"WindowOpenedOrChanged\":{\"window\":{"
+		"\"id\":102,\"title\":\"\",\"app_id\":null,"
+		"\"is_focused\":false}}}";
+	const char *ev_rename =
+		"{\"WindowOpenedOrChanged\":{\"window\":{"
+		"\"id\":101,\"title\":\"main.c - VS Code\","
+		"\"app_id\":\"code\",\"is_focused\":true}}}";
+	const char *ev_focus =
+		"{\"WindowFocusChanged\":{\"id\":100}}";
+	const char *ev_unfocus =
+		"{\"WindowFocusChanged\":{\"id\":null}}";
+	const char *ev_close =
+		"{\"WindowClosed\":{\"id\":100}}";
+	const char *ev_other =
+		"{\"WorkspacesChanged\":{\"workspaces\":[{\"id\":1}]}}";
+
+	/* 1. 直接 Socket {"Ok":{"Windows":[...]}} 包装解析与嵌套容错 */
+	assert(ms_dock_niri_parse_windows(reply, &wins, &n) == 0);
+	assert(n == 2);
+	assert(strcmp(wins[0].id, "10") == 0);
+	assert(!wins[0].focused);
+	/* 新开窗口只要 app_id 非空即便标题暂空也立即放行，标题回退 app_id */
+	assert(strcmp(wins[1].id, "12") == 0);
+	assert(strcmp(wins[1].title, "firefox") == 0);
+	assert(wins[1].focused);
+	free(wins);
+	wins = NULL;
+	n = 0;
+
+	/* 2. EventStream 增量事件：初始化/秒开/空壳/改名/聚焦/关闭 */
+	assert(!ms_dock_niri_apply_event("{\"Ok\":\"Handled\"}", &wins, &n));
+	assert(!ms_dock_niri_apply_event(ev_other, &wins, &n));
+	assert(ms_dock_niri_apply_event(ev_init, &wins, &n));
+	assert(n == 1 && strcmp(wins[0].id, "100") == 0 && wins[0].focused);
+
+	assert(ms_dock_niri_apply_event(ev_open_notitle, &wins, &n));
+	assert(n == 2 && strcmp(wins[1].id, "101") == 0);
+	assert(strcmp(wins[1].title, "code") == 0);
+	assert(!wins[0].focused && wins[1].focused);
+
+	assert(!ms_dock_niri_apply_event(ev_open_empty, &wins, &n));
+	assert(n == 2);
+
+	assert(ms_dock_niri_apply_event(ev_rename, &wins, &n));
+	assert(n == 2 && strcmp(wins[1].title, "main.c - VS Code") == 0);
+
+	assert(ms_dock_niri_apply_event(ev_focus, &wins, &n));
+	assert(wins[0].focused && !wins[1].focused);
+	assert(!ms_dock_niri_apply_event(ev_focus, &wins, &n));
+
+	assert(ms_dock_niri_apply_event(ev_unfocus, &wins, &n));
+	assert(!wins[0].focused && !wins[1].focused);
+
+	assert(ms_dock_niri_apply_event(ev_close, &wins, &n));
+	assert(n == 1 && strcmp(wins[0].id, "101") == 0);
+	free(wins);
+}
+
+static void test_icon_verified_persistent_skip(const char *tmp_dir)
+{
+	char *ini = g_build_filename(tmp_dir, "icon-verified.ini", NULL);
+	char *src1 = g_build_filename(tmp_dir, "v_src1.png", NULL);
+	char *out1 = g_build_filename(tmp_dir, "v_out1.png", NULL);
+	char *src2 = g_build_filename(tmp_dir, "v_src2.png", NULL);
+	struct ms_config cfg;
+	struct ms_palette pal;
+	struct ms_icon_verified_store st;
+	struct ms_icon_verified_store st2;
+	struct ms_app_icon_entry e1;
+	struct ms_app_icon_entry e2;
+	struct ms_app_icon_entry probe;
+	struct ms_icon_sched sched;
+	struct ms_icon_sched_stats ss;
+	struct ms_app_icon_list l1;
+	struct ms_app_icon_list l2;
+	int new_cnt = 0;
+
+	make_icon_case_png(src1, 1);
+	make_icon_case_png(out1, 0);
+	make_icon_case_png(src2, 0);
+
+	ms_config_defaults(&cfg);
+	ms_palette_generate(&cfg, &pal);
+
+	memset(&e1, 0, sizeof(e1));
+	snprintf(e1.desktop_id, sizeof(e1.desktop_id), "app1.desktop");
+	snprintf(e1.icon_path, sizeof(e1.icon_path), "%s", src1);
+	snprintf(e1.orig_icon_path, sizeof(e1.orig_icon_path), "%s", src1);
+	snprintf(e1.out_path, sizeof(e1.out_path), "%s", out1);
+	e1.info.shape = MS_ICON_SHAPE_SQUARE_FIT;
+	e1.info.recommended = MS_ICON_MODE_CROP_CIRCLE;
+	e1.info.inside_ratio = 0.96;
+	e1.info.corner_ratio = 0.88;
+	e1.mode = MS_ICON_MODE_CROP_CIRCLE;
+	e1.check_state = MS_ICON_CHK_GENERATED;
+	e1.analyzed = true;
+	e1.compliant = true;
+	e1.generated = true;
+
+	/* e2 为源图直通（无成品文件）也必须支持持久核验跳过 */
+	memset(&e2, 0, sizeof(e2));
+	snprintf(e2.desktop_id, sizeof(e2.desktop_id), "app2.desktop");
+	snprintf(e2.icon_path, sizeof(e2.icon_path), "%s", src2);
+	snprintf(e2.orig_icon_path, sizeof(e2.orig_icon_path), "%s", src2);
+	e2.info.shape = MS_ICON_SHAPE_CIRCLE;
+	e2.info.recommended = MS_ICON_MODE_SCALE_ONLY;
+	e2.mode = MS_ICON_MODE_SCALE_ONLY;
+	e2.check_state = MS_ICON_CHK_PASSED_SRC;
+	e2.analyzed = true;
+	e2.compliant = true;
+
+	ms_icon_verified_init(&st);
+	ms_icon_verified_record(&st, &e1, &cfg, &pal, false);
+	ms_icon_verified_record(&st, &e2, &cfg, &pal, false);
+	st.all_verified = true;
+	snprintf(st.env_sig, sizeof(st.env_sig), "test-theme|abc");
+	snprintf(st.cfg_sig, sizeof(st.cfg_sig), "480|0|123");
+	assert(ms_icon_verified_save_to(ini, &st) == 0);
+	ms_icon_verified_destroy(&st);
+
+	/* 1. 跨实例重启加载应完整恢复全局锁与单应用元数据 */
+	ms_icon_verified_init(&st2);
+	assert(ms_icon_verified_load_from(ini, &st2) == 0);
+	assert(st2.all_verified);
+	assert(strcmp(st2.env_sig, "test-theme|abc") == 0);
+
+	memset(&probe, 0, sizeof(probe));
+	snprintf(probe.desktop_id, sizeof(probe.desktop_id), "app1.desktop");
+	/* 应用 .desktop 后 icon_path 变为 out_path，但 orig_icon_path 仍稳 */
+	snprintf(probe.icon_path, sizeof(probe.icon_path), "%s", out1);
+	snprintf(probe.orig_icon_path, sizeof(probe.orig_icon_path),
+		 "%s", src1);
+	snprintf(probe.out_path, sizeof(probe.out_path), "%s", out1);
+	probe.applied = true;
+	assert(ms_icon_verified_check_and_hydrate(&st2, &probe,
+						  &cfg, &pal, true));
+	assert(probe.analyzed && probe.compliant && !probe.manual);
+	assert(probe.info.shape == MS_ICON_SHAPE_SQUARE_FIT);
+	assert(probe.mode == MS_ICON_MODE_CROP_CIRCLE);
+
+	/* 源图直通（无成品 PNG）同样命中跳过 */
+	memset(&probe, 0, sizeof(probe));
+	snprintf(probe.desktop_id, sizeof(probe.desktop_id), "app2.desktop");
+	snprintf(probe.icon_path, sizeof(probe.icon_path), "%s", src2);
+	snprintf(probe.orig_icon_path, sizeof(probe.orig_icon_path),
+		 "%s", src2);
+	assert(ms_icon_verified_check_and_hydrate(&st2, &probe,
+						  &cfg, &pal, true));
+	assert(probe.check_state == MS_ICON_CHK_PASSED_SRC);
+
+	/* 2. 修改全局输出尺寸应使自动项失效，但手动锁定项保持受保护 */
+	e1.mode = MS_ICON_MODE_PLATE_LOGO;
+	e1.applied = true;
+	ms_icon_verified_record(&st2, &e1, &cfg, &pal, true);
+	cfg.icon_out_size = 256;
+
+	memset(&probe, 0, sizeof(probe));
+	snprintf(probe.desktop_id, sizeof(probe.desktop_id), "app2.desktop");
+	snprintf(probe.icon_path, sizeof(probe.icon_path), "%s", src2);
+	snprintf(probe.orig_icon_path, sizeof(probe.orig_icon_path),
+		 "%s", src2);
+	assert(!ms_icon_verified_check_and_hydrate(&st2, &probe,
+						   &cfg, &pal, false));
+
+	memset(&probe, 0, sizeof(probe));
+	snprintf(probe.desktop_id, sizeof(probe.desktop_id), "app1.desktop");
+	snprintf(probe.icon_path, sizeof(probe.icon_path), "%s", out1);
+	snprintf(probe.orig_icon_path, sizeof(probe.orig_icon_path),
+		 "%s", src1);
+	snprintf(probe.out_path, sizeof(probe.out_path), "%s", out1);
+	probe.applied = true;
+	assert(ms_icon_verified_check_and_hydrate(&st2, &probe,
+						  &cfg, &pal, true));
+	assert(probe.manual && probe.mode == MS_ICON_MODE_PLATE_LOGO);
+
+	/* 3. 调度器跳过已锁定项不做无意义循环，但新应用仍立即抢占 */
+	ms_icon_sched_init(&sched);
+	ms_icon_list_init(&l1);
+	ms_icon_list_init(&l2);
+	add_dummy_app(&l1, "app1.desktop");
+	add_dummy_app(&l1, "app2.desktop");
+	ms_icon_sched_set_verified(&sched, "app1.desktop", true);
+	ms_icon_sched_set_verified(&sched, "app2.desktop", true);
+	assert(ms_icon_sched_sync(&sched, &l1, true, &new_cnt) == 0);
+	ms_icon_sched_stats(&sched, &ss);
+	assert(ss.normal_pending == 0 && ss.verified_total == 2);
+
+	/* 周期巡检同样 0 入队 */
+	assert(ms_icon_sched_sync(&sched, &l1, true, &new_cnt) == 0);
+	ms_icon_sched_stats(&sched, &ss);
+	assert(ss.normal_pending == 0);
+
+	/* 新安装 app3.desktop 立即进入高优队列并被优先弹出 */
+	add_dummy_app(&l2, "app1.desktop");
+	add_dummy_app(&l2, "app2.desktop");
+	add_dummy_app(&l2, "app3.desktop");
+	assert(ms_icon_sched_sync(&sched, &l2, true, &new_cnt) == 0);
+	assert(new_cnt == 1);
+	ms_icon_sched_stats(&sched, &ss);
+	assert(ss.priority_pending == 1 && ss.normal_pending == 0);
+	{
+		bool prio = false;
+
+		assert(ms_icon_sched_pop_next(&sched, &probe, &prio, NULL));
+		assert(prio && strcmp(probe.desktop_id, "app3.desktop") == 0);
+	}
+
+	/* 强制全量重生成会清空锁定并全部入队 */
+	assert(ms_icon_sched_force_all(&sched, &l2) == 0);
+	ms_icon_sched_stats(&sched, &ss);
+	assert(ss.verified_total == 0 && ss.normal_pending == 3);
+
+	ms_icon_list_destroy(&l1);
+	ms_icon_list_destroy(&l2);
+	ms_icon_sched_destroy(&sched);
+	ms_icon_verified_destroy(&st2);
+	g_free(src2);
+	g_free(out1);
+	g_free(src1);
+	g_free(ini);
+}
+
+static void write_sysfs_mock(const char *dir, const char *name,
+			     const char *val)
+{
+	char *p = g_build_filename(dir, name, NULL);
+
+	assert(g_mkdir_with_parents(dir, 0755) == 0);
+	assert(g_file_set_contents(p, val, -1, NULL));
+	g_free(p);
+}
+
+static void test_panel_core_notif_clip_devices(const char *tmp_dir)
+{
+	struct ms_notif_store ns;
+	struct ms_notif_store ns2;
+	struct ms_clip_store cs;
+	struct ms_clip_store cs2;
+	struct ms_dev_snapshot dev;
+	char *npath = g_build_filename(tmp_dir, "notif.ini", NULL);
+	char *cpath = g_build_filename(tmp_dir, "clip.ini", NULL);
+	char *cdir = g_build_filename(tmp_dir, "clip_imgs", NULL);
+	char *sysfs = g_build_filename(tmp_dir, "mock_usb", NULL);
+	char *hub_d = g_build_filename(sysfs, "1-1", NULL);
+	char *ph_d = g_build_filename(sysfs, "3-2", NULL);
+	char *ph_if = g_build_filename(ph_d, "3-2:1.0", NULL);
+	char *ms_d = g_build_filename(sysfs, "3-7", NULL);
+	char *ms_if = g_build_filename(ms_d, "3-7:1.0", NULL);
+	char *v4_ini = g_build_filename(tmp_dir, "v4.ini", NULL);
+	char fbuf[32];
+	const char *mako_j =
+		"[{\"id\":2,\"app_name\":\"QQ\",\"summary\":\"Friend\","
+		"\"body\":\"Hello World\",\"urgency\":\"normal\"},"
+		"{\"id\":1,\"app_name\":\"System\",\"summary\":\"Alert\","
+		"\"body\":\"Disk 90%\",\"urgency\":\"critical\"}]";
+	const char *lsblk_j =
+		"{\"blockdevices\":["
+		"{\"name\":\"sda\",\"size\":500000000000,\"rm\":false,"
+		"\"tran\":\"sata\",\"model\":\"KingFast\",\"type\":\"disk\","
+		"\"children\":["
+		"{\"name\":\"sda1\",\"label\":\"Data\",\"mountpoint\":"
+		"\"/Server\",\"size\":500000000000,\"fsused\":200000000000,"
+		"\"fsavail\":300000000000,\"fsuse%\":\"40%\",\"fstype\":"
+		"\"btrfs\",\"rm\":false,\"type\":\"part\"}"
+		"]},"
+		"{\"name\":\"zram0\",\"mountpoint\":\"[SWAP]\","
+		"\"fstype\":\"swap\",\"type\":\"disk\"},"
+		"{\"name\":\"sdb\",\"size\":32000000000,\"rm\":true,"
+		"\"tran\":\"usb\",\"model\":\"SanDisk\",\"type\":\"disk\","
+		"\"children\":["
+		"{\"name\":\"sdb1\",\"label\":\"USBKEY\",\"mountpoint\":null,"
+		"\"size\":32000000000,\"fstype\":\"exfat\",\"rm\":true,"
+		"\"type\":\"part\"}]}]}";
+	const char *gio_txt =
+		"Mount(0): Xiaomi 14\n"
+		"  Type: GProxyMount\n"
+		"  default_location=mtp://Xiaomi_Xiaomi_14_SN9988/\n";
+	const char *adb_txt =
+		"List of devices attached\n"
+		"PIX9SERIAL   unauthorized usb:3-5 model:Pixel_9\n";
+	const unsigned char fake_png[] = {
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4
+	};
+
+	/* 1. 通知中心：导入 makoctl JSON、去重、删除与磁盘持久化 */
+	ms_notif_store_init(&ns);
+	assert(ms_notif_store_parse_mako_json(&ns, mako_j) == 2);
+	assert(ns.count == 2);
+	assert(strcmp(ns.items[0].app_name, "QQ") == 0);
+	assert(strcmp(ns.items[0].body, "Hello World") == 0);
+	assert(ns.items[1].urgency == 2);
+	assert(ms_notif_store_push(&ns, "QQ", "Friend", "Hello World",
+				   1, ns.items[0].ts + 1));
+	assert(ns.count == 2);
+	assert(ms_notif_store_save_to(npath, &ns) == 0);
+	ms_notif_store_init(&ns2);
+	assert(ms_notif_store_load_from(npath, &ns2) == 0);
+	assert(ns2.count == 2 && strcmp(ns2.items[0].body, "Hello World") == 0);
+	assert(ms_notif_store_remove(&ns2, ns2.items[0].id));
+	assert(ns2.count == 1);
+	ms_notif_store_destroy(&ns);
+	ms_notif_store_destroy(&ns2);
+
+	/* 2. 剪贴板：文本去重、PNG 图片缓存、置顶与持久化 */
+	ms_clip_store_init(&cs);
+	assert(!ms_clip_store_add_text(&cs, "   \n\t ", 100));
+	assert(ms_clip_store_add_text(&cs, "hello\nmaterial-shell", 101));
+	assert(ms_clip_store_add_image(&cs, fake_png, sizeof(fake_png),
+				       cdir, 102));
+	assert(cs.count == 2 && cs.items[0].kind == MS_CLIP_IMAGE);
+	/* 重复复制旧文本应置顶且不产生重复条目 */
+	assert(ms_clip_store_add_text(&cs, "hello\nmaterial-shell", 103));
+	assert(cs.count == 2 && cs.items[0].kind == MS_CLIP_TEXT);
+	assert(ms_clip_store_toggle_pin(&cs, cs.items[0].id));
+	assert(cs.items[0].pinned);
+	assert(ms_clip_store_save_to(cpath, &cs) == 0);
+	ms_clip_store_init(&cs2);
+	assert(ms_clip_store_load_from(cpath, &cs2) == 0);
+	assert(cs2.count == 2 && cs2.items[0].pinned);
+	assert(strcmp(cs2.items[0].text, "hello\nmaterial-shell") == 0);
+	assert(cs2.items[1].kind == MS_CLIP_IMAGE);
+	ms_clip_store_clear(&cs2, true);
+	assert(cs2.count == 1 && cs2.items[0].pinned);
+	ms_clip_store_destroy(&cs);
+	ms_clip_store_destroy(&cs2);
+
+	/* 3. 设备与分区：lsblk 分区 + sysfs Android 型号 + MTP/ADB 联动 */
+	ms_dev_snapshot_init(&dev);
+	assert(ms_dev_parse_lsblk_json(lsblk_j, &dev) == 0);
+	assert(dev.part_count == 2);
+	assert(strcmp(dev.parts[0].disk_model, "KingFast") == 0);
+	assert(dev.parts[0].mounted && dev.parts[0].use_pct == 40);
+	assert(dev.parts[1].removable && !dev.parts[1].mounted);
+
+	write_sysfs_mock(hub_d, "idVendor", "8087\n");
+	write_sysfs_mock(hub_d, "idProduct", "8008\n");
+	write_sysfs_mock(hub_d, "bDeviceClass", "09\n");
+
+	write_sysfs_mock(ph_d, "idVendor", "2717\n");
+	write_sysfs_mock(ph_d, "idProduct", "ff48\n");
+	write_sysfs_mock(ph_d, "bDeviceClass", "00\n");
+	write_sysfs_mock(ph_d, "product", "Xiaomi 14\n");
+	write_sysfs_mock(ph_d, "serial", "SN9988\n");
+	write_sysfs_mock(ph_if, "bInterfaceClass", "06\n");
+	write_sysfs_mock(ph_if, "interface", "MTP\n");
+
+	write_sysfs_mock(ms_d, "idVendor", "4e53\n");
+	write_sysfs_mock(ms_d, "idProduct", "5406\n");
+	write_sysfs_mock(ms_d, "bDeviceClass", "00\n");
+	write_sysfs_mock(ms_d, "product", "USB Mouse\n");
+	write_sysfs_mock(ms_if, "bInterfaceClass", "03\n");
+
+	assert(ms_dev_scan_usb_sysfs(sysfs, &dev) == 0);
+	assert(dev.usb_count == 2);
+	assert(dev.usb[0].kind == MS_USB_PHONE);
+	assert(strcmp(dev.usb[0].vendor, "Xiaomi") == 0);
+	assert(strcmp(dev.usb[0].product, "Xiaomi 14") == 0);
+	/* 内核已暴露 class=06 MTP 接口，即使无 gvfs-mtp 也应识别为文件传输 */
+	assert(dev.usb[0].conn_state == MS_CONN_MTP_READY);
+	assert(dev.usb[1].kind == MS_USB_INPUT);
+
+	/* 仅充电模式手机（无 MTP/ADB 接口）应识别为 MS_CONN_USB_ONLY */
+	{
+		char *ch_d = g_build_filename(sysfs, "1-4", NULL);
+		struct ms_dev_snapshot dev2;
+
+		write_sysfs_mock(ch_d, "idVendor", "22d9\n");
+		write_sysfs_mock(ch_d, "idProduct", "2760\n");
+		write_sysfs_mock(ch_d, "bDeviceClass", "00\n");
+		write_sysfs_mock(ch_d, "product", "RMX2205\n");
+		ms_dev_snapshot_init(&dev2);
+		assert(ms_dev_scan_usb_sysfs(sysfs, &dev2) == 0);
+		assert(dev2.usb_count == 3);
+		assert(strcmp(dev2.usb[0].product, "RMX2205") == 0);
+		assert(dev2.usb[0].conn_state == MS_CONN_USB_ONLY);
+		ms_dev_snapshot_destroy(&dev2);
+		rm_tree(ch_d);
+		g_free(ch_d);
+	}
+
+	ms_dev_merge_gio_mounts(gio_txt, &dev);
+	assert(dev.usb[0].conn_state == MS_CONN_MTP_READY);
+	assert(strstr(dev.usb[0].mount_uri, "mtp://") != NULL);
+
+	ms_dev_merge_adb_devices(adb_txt, &dev);
+	assert(dev.usb_count == 3);
+	assert(dev.usb[0].kind == MS_USB_PHONE &&
+	       dev.usb[1].kind == MS_USB_PHONE);
+	assert(dev.usb[0].conn_state == MS_CONN_ADB_UNAUTH ||
+	       dev.usb[1].conn_state == MS_CONN_ADB_UNAUTH);
+
+	ms_dev_format_bytes(512ULL * 1024ULL * 1024ULL * 1024ULL,
+			    fbuf, sizeof(fbuf));
+	assert(strcmp(fbuf, "512.0 GB") == 0);
+	ms_dev_snapshot_destroy(&dev);
+
+	/* 4. v4 -> v5 配置迁移：自动开启左上角通知/剪贴板/设备按钮 */
+	{
+		struct ms_config c;
+
+		assert(g_file_set_contents(
+			v4_ini,
+			"[layout]\nconfig_version=4\nmodule_flags=6134\n",
+			-1, NULL));
+		assert(ms_config_load_from(v4_ini, &c) == 0);
+		assert((c.module_flags & MS_MOD_NOTIF) != 0);
+		assert((c.module_flags & MS_MOD_CLIPBOARD) != 0);
+		assert((c.module_flags & MS_MOD_DEVICES) != 0);
+	}
+
+	g_free(v4_ini);
+	g_free(ms_if);
+	g_free(ms_d);
+	g_free(ph_if);
+	g_free(ph_d);
+	g_free(hub_d);
+	g_free(sysfs);
+	g_free(cdir);
+	g_free(cpath);
+	g_free(npath);
+}
+
+static void test_dock_mode_and_winkey_fsm(const char *tmp_dir)
+{
+	struct ms_config a;
+	struct ms_config b;
+	struct ms_winkey_fsm fsm;
+	char *ini = g_build_filename(tmp_dir, "dock_mode.ini", NULL);
+	int64_t t = 1000000;
+
+	/* 1. dock_mode 默认值、钳位与 INI 往返 */
+	ms_config_defaults(&a);
+	assert(a.dock_mode == MS_DOCK_ALWAYS);
+	a.dock_mode = (enum ms_dock_mode)99;
+	ms_config_clamp(&a);
+	assert(a.dock_mode == MS_DOCK_ALWAYS);
+
+	a.dock_mode = MS_DOCK_AUTOHIDE;
+	assert(ms_config_save_to(ini, &a) == 0);
+	assert(ms_config_load_from(ini, &b) == 0);
+	assert(b.dock_mode == MS_DOCK_AUTOHIDE);
+
+	a.dock_mode = MS_DOCK_HIDDEN;
+	a.module_flags &= ~MS_MOD_BOTTOM_DOCK;
+	assert(ms_config_save_to(ini, &a) == 0);
+	assert(ms_config_load_from(ini, &b) == 0);
+	assert(b.dock_mode == MS_DOCK_HIDDEN);
+	assert((b.module_flags & MS_MOD_BOTTOM_DOCK) == 0);
+
+	/* 2. 单按 Win 键状态机：轻按触发、防抖、组合键/滚轮/长按不误触 */
+	ms_winkey_fsm_init(&fsm);
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t));
+	assert(ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 90000));
+
+	/* 50ms 内双设备重复上报须被防抖屏蔽 */
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t + 110000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 140000));
+
+	/* 超过防抖窗口后右 Win 单按触发 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_RIGHTMETA, 1, t));
+	assert(ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_RIGHTMETA, 0, t + 80000));
+
+	/* Mod+X 组合键不触发 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_X, 1, t + 20000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_X, 0, t + 60000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 90000));
+
+	/* Mod+鼠标滚轮不触发 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_REL, REL_WHEEL, 1, t + 40000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 90000));
+
+	/* Mod+鼠标左键拖拽不触发 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, BTN_LEFT, 1, t + 30000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, BTN_LEFT, 0, t + 60000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 90000));
+
+	/* Ctrl+Win 组合不触发 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTCTRL, 1, t));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t + 20000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 60000));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTCTRL, 0, t + 80000));
+
+	/* 长按超过 450ms 不触发 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t));
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 600000));
+
+	/* 模拟设备热插拔导致非 Win 键计数残留，超时后自动复位 */
+	t += 500000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_A, 1, t));
+	t += MS_WINKEY_STALE_OTHER_US + 100000;
+	assert(!ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 1, t));
+	assert(ms_winkey_fsm_feed(&fsm, EV_KEY, KEY_LEFTMETA, 0, t + 70000));
+
+	g_free(ini);
+}
+
+static void test_self_exe_deleted_strip(const char *tmp_dir)
+{
+	char buf[MS_PATH_MAX];
+	char *real_del = g_build_filename(tmp_dir, "real (deleted)", NULL);
+
+	/* 1. 内核为已替换二进制附加的 " (deleted)" 应被干净剥离 */
+	snprintf(buf, sizeof(buf), "%s/material-shell (deleted)", tmp_dir);
+	assert(ms_strip_deleted_suffix(buf));
+	assert(g_str_has_suffix(buf, "/material-shell"));
+
+	/* 2. 正常路径与仅后缀字符串不应被误改 */
+	snprintf(buf, sizeof(buf), "%s/material-shell", tmp_dir);
+	assert(!ms_strip_deleted_suffix(buf));
+	snprintf(buf, sizeof(buf), " (deleted)");
+	assert(!ms_strip_deleted_suffix(buf));
+
+	/* 3. 磁盘上真实存在的同名文件不得被剥离 */
+	assert(g_file_set_contents(real_del, "x", 1, NULL));
+	snprintf(buf, sizeof(buf), "%s", real_del);
+	assert(!ms_strip_deleted_suffix(buf));
+	assert(strcmp(buf, real_del) == 0);
+
+	/* 4. 单元测试进程启用 avoid_test_bin 时回退为 MS_APP_NAME */
+	ms_self_exe_path(buf, sizeof(buf), true);
+	assert(strcmp(buf, MS_APP_NAME) == 0);
+
+	ms_self_exe_path(buf, sizeof(buf), false);
+	assert(buf[0] != '\0');
+	assert(!g_str_has_suffix(buf, " (deleted)"));
+
+	g_free(real_del);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/material-shell-test-XXXXXX";
@@ -1393,6 +2047,12 @@ int main(void)
 	test_shell_ipc_roundtrip(tmp_dir);
 	test_i18n_and_config_ext(tmp_dir);
 	test_keybinds_engine(tmp_dir);
+	test_workspace_display_styles(tmp_dir);
+	test_niri_dock_event_stream();
+	test_icon_verified_persistent_skip(tmp_dir);
+	test_panel_core_notif_clip_devices(tmp_dir);
+	test_dock_mode_and_winkey_fsm(tmp_dir);
+	test_self_exe_deleted_strip(tmp_dir);
 	rm_tree(tmp_dir);
 	printf("ALL material-shell core tests PASSED!\n");
 	return 0;

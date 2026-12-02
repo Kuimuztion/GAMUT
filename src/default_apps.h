@@ -121,6 +121,18 @@ void ms_defapp_list_destroy(struct ms_defapp_list *list);
 int ms_defapp_scan(enum ms_defapp_cat cat, struct ms_defapp_list *list);
 
 /*
+ * ms_defapp_scan_all - 单次遍历系统应用并批量探测全部 7 类默认应用
+ * @lists: 长度为 MS_DEFAPP_COUNT 的输出列表数组，非 NULL
+ *
+ * 相比逐类调用 7 次 ms_defapp_scan，仅调用 1 次 g_app_info_get_all()、
+ * 读取 1 次 mimeapps.list 与遍历 1 次用户目录，大幅缩短扫描耗时。
+ *
+ * 返回值: 0 成功；-EINVAL 参数非法。
+ * 线程安全: 否（需独占访问输出数组，可在单一后台工作线程调用）。
+ */
+int ms_defapp_scan_all(struct ms_defapp_list lists[MS_DEFAPP_COUNT]);
+
+/*
  * ms_defapp_set - 将指定 desktop ID 设为某分类的系统默认应用
  * @cat:        目标分类枚举值
  * @desktop_id: 目标应用 desktop ID（如 "org.kde.dolphin.desktop"），非 NULL

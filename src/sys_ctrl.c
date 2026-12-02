@@ -890,17 +890,13 @@ bool ms_sys_signal_gamma_daemon(void)
 void ms_sys_ensure_gamma_daemon(void)
 {
 	char exe[MS_PATH_MAX];
-	ssize_t n;
 	char *argv[3];
 
 	if (ms_sys_signal_gamma_daemon())
 		return;
 	if (!g_getenv("WAYLAND_DISPLAY"))
 		return;
-	n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-	if (n <= 0)
-		return;
-	exe[n] = '\0';
+	ms_self_exe_path(exe, sizeof(exe), false);
 	argv[0] = exe;
 	argv[1] = (char *)"--gamma-daemon";
 	argv[2] = NULL;

@@ -15,6 +15,7 @@
 #include "launcher.h"
 #include "niri_ws.h"
 #include "palette.h"
+#include "quick_panel.h"
 #include "render.h"
 #include "screenshot.h"
 #include "shell_daemon.h"
@@ -31,9 +32,13 @@ struct cli_opts {
 	bool		do_deploy;
 	bool		do_desktop_wall;
 	bool		do_calendar;
+	bool		do_notif;
+	bool		do_clip;
+	bool		do_devices;
 	bool		do_launcher;
 	bool		do_launcher_daemon;
 	bool		do_dock;
+	bool		do_dock_toggle;
 	bool		do_shell_daemon;
 	bool		do_auto_icons;
 	bool		do_apply_icons;
@@ -65,8 +70,12 @@ static void print_usage(void)
 	       "  --launcher                切换弹出 Material 3 应用启动器\n"
 	       "  --launcher-daemon         常驻预热应用启动器（毫秒级弹出）\n"
 	       "  --dock                    启动桌面底部真实运行窗口任务栏\n"
+	       "  --dock-toggle             切换呼出/收回底部任务栏\n"
 	       "  --shell-daemon            单进程常驻壳层 (Dock/日历/启动器)\n"
 	       "  --calendar                切换弹出大号 Material 3 日历\n"
+	       "  --notifications           切换弹出左上角通知中心面板\n"
+	       "  --clipboard               切换弹出左上角剪贴板历史面板\n"
+	       "  --devices                 切换弹出左上角设备与分区面板\n"
 	       "  --wallpaper <路径>        从壁纸采样 Material 3 配色\n"
 	       "  --apply-wallpaper         同步将当前壁纸设为桌面壁纸\n"
 	       "  --sync-plasma             同步当前 Plasma 壁纸并配色\n"
@@ -114,11 +123,23 @@ static int parse_args(int argc, char **argv, struct cli_opts *o)
 		} else if (strcmp(a, "--dock") == 0) {
 			o->do_dock = true;
 			o->cli_only = true;
+		} else if (strcmp(a, "--dock-toggle") == 0) {
+			o->do_dock_toggle = true;
+			o->cli_only = true;
 		} else if (strcmp(a, "--shell-daemon") == 0) {
 			o->do_shell_daemon = true;
 			o->cli_only = true;
 		} else if (strcmp(a, "--calendar") == 0) {
 			o->do_calendar = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--notifications") == 0) {
+			o->do_notif = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--clipboard") == 0) {
+			o->do_clip = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--devices") == 0) {
+			o->do_devices = true;
 			o->cli_only = true;
 		} else if (strcmp(a, "--auto-icons") == 0) {
 			o->do_auto_icons = true;
@@ -402,6 +423,12 @@ static int run_cli_actions(const struct cli_opts *o,
 		return ms_shell_daemon_run(cfg, pal, o->do_apply_icons);
 	if (o->do_calendar)
 		return ms_calendar_toggle(cfg, pal);
+	if (o->do_notif)
+		return ms_panel_toggle(cfg, pal, MS_PANEL_TAB_NOTIF);
+	if (o->do_clip)
+		return ms_panel_toggle(cfg, pal, MS_PANEL_TAB_CLIP);
+	if (o->do_devices)
+		return ms_panel_toggle(cfg, pal, MS_PANEL_TAB_DEVICES);
 	if (o->do_icon_daemon)
 		return ms_icon_daemon_run(cfg, pal, o->do_apply_icons);
 	if (o->do_niri_ws)
@@ -477,6 +504,14 @@ int main(int argc, char **argv)
 		return 0;
 	if (opts.do_calendar && ms_calendar_try_toggle_daemon())
 		return 0;
+	if (opts.do_notif && ms_panel_try_toggle_daemon(MS_PANEL_TAB_NOTIF))
+		return 0;
+	if (opts.do_clip && ms_panel_try_toggle_daemon(MS_PANEL_TAB_CLIP))
+		return 0;
+	if (opts.do_devices && ms_panel_try_toggle_daemon(MS_PANEL_TAB_DEVICES))
+		return 0;
+	if (opts.do_dock_toggle)
+		return ms_dock_try_toggle_daemon() ? 0 : 1;
 
 	/*
 	 * 默认选用轻量化 Cairo GSK 渲染器：避免每个 GTK4 进程拉起数十 MB

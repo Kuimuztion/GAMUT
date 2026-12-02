@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+#include <errno.h>
+#include <fcntl.h>
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
 #include <glib-unix.h>
@@ -16,6 +18,7 @@
 #include "icon_watch.h"
 #include "launcher.h"
 #include "niri_ws.h"
+#include "quick_panel.h"
 #include "render.h"
 #include "shell_daemon.h"
 #include "shell_ipc.h"
@@ -27,6 +30,8 @@
 #define ICON_BOOT_DELAY_MS	1500U
 #define IPC_WAIT_US		50000
 
+static volatile sig_atomic_t g_rt_pipe_wr = -1;
+
 struct shell_daemon_state {
 	GtkApplication			*app;
 	GtkCssProvider			*css;
@@ -35,9 +40,12 @@ struct shell_daemon_state {
 	struct ms_dock_handle		*dock;
 	struct ms_cal_handle		*cal;
 	struct ms_launcher_handle	*launcher;
+	struct ms_panel_handle		*panel;
 	struct ms_niri_ws_worker	*niri_ws;
 	struct ms_gamma_worker		*gamma;
 	struct ms_icon_watcher		*icon_w;
+	int				rt_pipe[2];
+	guint				rt_src;
 	guint				sig_usr1;
 	guint				sig_hup;
 	guint				sig_usr2;
@@ -57,6 +65,8 @@ static void toggle_calendar(struct shell_daemon_state *st)
 {
 	if (ms_launcher_daemon_visible(st->launcher))
 		ms_launcher_daemon_hide(st->launcher);
+	if (ms_panel_daemon_visible(st->panel))
+		ms_panel_daemon_hide(st->panel);
 	ms_calendar_daemon_toggle(st->cal);
 }
 
@@ -64,7 +74,123 @@ static void toggle_launcher(struct shell_daemon_state *st)
 {
 	if (ms_calendar_daemon_visible(st->cal))
 		ms_calendar_daemon_hide(st->cal);
+	if (ms_panel_daemon_visible(st->panel))
+		ms_panel_daemon_hide(st->panel);
 	ms_launcher_daemon_toggle(st->launcher);
+}
+
+static void toggle_panel(struct shell_daemon_state *st, enum ms_panel_tab tab)
+{
+	if (ms_calendar_daemon_visible(st->cal))
+		ms_calendar_daemon_hide(st->cal);
+	if (ms_launcher_daemon_visible(st->launcher))
+		ms_launcher_daemon_hide(st->launcher);
+	ms_panel_daemon_toggle(st->panel, tab);
+}
+
+static void on_rt_panel_sig(int sig)
+{
+	int fd = g_rt_pipe_wr;
+	unsigned char code;
+
+	if (fd < 0)
+		return;
+	if (sig == SIGRTMIN + 1)
+		code = 1;
+	else if (sig == SIGRTMIN + 2)
+		code = 2;
+	else if (sig == SIGRTMIN + 3)
+		code = 3;
+	else if (sig == SIGRTMIN + 4)
+		code = 4;
+	else
+		return;
+	{
+		ssize_t n = write(fd, &code, 1);
+
+		(void)n;
+	}
+}
+
+static gboolean on_rt_pipe_readable(gint fd, GIOCondition cond, gpointer data)
+{
+	struct shell_daemon_state *st = data;
+	unsigned char buf[32];
+	ssize_t n;
+	ssize_t i;
+
+	(void)cond;
+	if (st->cleaned_up)
+		return G_SOURCE_REMOVE;
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		for (i = 0; i < n; ++i) {
+			if (buf[i] == 1)
+				toggle_panel(st, MS_PANEL_TAB_NOTIF);
+			else if (buf[i] == 2)
+				toggle_panel(st, MS_PANEL_TAB_CLIP);
+			else if (buf[i] == 3)
+				toggle_panel(st, MS_PANEL_TAB_DEVICES);
+			else if (buf[i] == 4)
+				ms_dock_toggle_visible(st->dock);
+		}
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+static void setup_rt_panel_signals(struct shell_daemon_state *st)
+{
+	struct sigaction sa;
+	int i;
+
+	st->rt_pipe[0] = -1;
+	st->rt_pipe[1] = -1;
+	if (pipe(st->rt_pipe) != 0)
+		return;
+	for (i = 0; i < 2; ++i) {
+		int fl = fcntl(st->rt_pipe[i], F_GETFL, 0);
+
+		if (fl >= 0)
+			fcntl(st->rt_pipe[i], F_SETFL, fl | O_NONBLOCK);
+		fcntl(st->rt_pipe[i], F_SETFD, FD_CLOEXEC);
+	}
+	g_rt_pipe_wr = st->rt_pipe[1];
+	st->rt_src = g_unix_fd_add(st->rt_pipe[0], G_IO_IN,
+				   on_rt_pipe_readable, st);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_rt_panel_sig;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESTART;
+	sigaction(SIGRTMIN + 1, &sa, NULL);
+	sigaction(SIGRTMIN + 2, &sa, NULL);
+	sigaction(SIGRTMIN + 3, &sa, NULL);
+	sigaction(SIGRTMIN + 4, &sa, NULL);
+}
+
+static void teardown_rt_panel_signals(struct shell_daemon_state *st)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = SIG_DFL;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGRTMIN + 1, &sa, NULL);
+	sigaction(SIGRTMIN + 2, &sa, NULL);
+	sigaction(SIGRTMIN + 3, &sa, NULL);
+	sigaction(SIGRTMIN + 4, &sa, NULL);
+	g_rt_pipe_wr = -1;
+	if (st->rt_src) {
+		g_source_remove(st->rt_src);
+		st->rt_src = 0;
+	}
+	if (st->rt_pipe[0] >= 0) {
+		close(st->rt_pipe[0]);
+		st->rt_pipe[0] = -1;
+	}
+	if (st->rt_pipe[1] >= 0) {
+		close(st->rt_pipe[1]);
+		st->rt_pipe[1] = -1;
+	}
 }
 
 static gboolean apply_reload_cb(gpointer data)
@@ -82,6 +208,7 @@ static gboolean apply_reload_cb(gpointer data)
 	ms_dock_apply_reload(st->dock, &st->cfg, &st->pal);
 	ms_calendar_daemon_reload(st->cal, &st->cfg, &st->pal);
 	ms_launcher_daemon_reload(st->launcher, &st->cfg, &st->pal);
+	ms_panel_daemon_reload(st->panel, &st->cfg, &st->pal);
 	ms_sys_gamma_worker_reload(st->gamma);
 	ms_icon_watcher_update_cfg(st->icon_w, &st->cfg, &st->pal);
 	return G_SOURCE_REMOVE;
@@ -142,12 +269,33 @@ static const char *dispatch_ipc_cmd(struct shell_daemon_state *st,
 		toggle_launcher(st);
 		return "ok\n";
 	}
+	if (strcmp(cmd, "panel:notif") == 0) {
+		toggle_panel(st, MS_PANEL_TAB_NOTIF);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "panel:clip") == 0) {
+		toggle_panel(st, MS_PANEL_TAB_CLIP);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "panel:dev") == 0) {
+		toggle_panel(st, MS_PANEL_TAB_DEVICES);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "dock:toggle") == 0) {
+		ms_dock_toggle_visible(st->dock);
+		return "ok\n";
+	}
 	if (strcmp(cmd, "reload") == 0) {
 		schedule_reload(st);
 		return "ok\n";
 	}
 	if (strcmp(cmd, "gamma") == 0) {
 		ms_sys_gamma_worker_reload(st->gamma);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "icons") == 0) {
+		ms_icon_watcher_reload_verified(st->icon_w);
+		ms_dock_refresh_icons(st->dock);
 		return "ok\n";
 	}
 	if (strcmp(cmd, "quit") == 0) {
@@ -282,6 +430,7 @@ static void cleanup_daemon_state(struct shell_daemon_state *st)
 	st->cleaned_up = true;
 
 	clear_signal_sources(st);
+	teardown_rt_panel_signals(st);
 	if (st->cfg_mon) {
 		g_file_monitor_cancel(st->cfg_mon);
 		g_clear_object(&st->cfg_mon);
@@ -299,6 +448,8 @@ static void cleanup_daemon_state(struct shell_daemon_state *st)
 	ms_sys_gamma_worker_stop(st->gamma);
 	st->gamma = NULL;
 
+	ms_panel_detach(st->panel);
+	st->panel = NULL;
 	ms_launcher_detach(st->launcher);
 	st->launcher = NULL;
 	ms_calendar_detach(st->cal);
@@ -340,6 +491,7 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 	st->dock = ms_dock_attach(app, &st->cfg, &st->pal);
 	st->cal = ms_calendar_attach(app, &st->cfg, &st->pal);
 	st->launcher = ms_launcher_attach(app, &st->cfg, &st->pal);
+	st->panel = ms_panel_attach(app, &st->cfg, &st->pal);
 	st->niri_ws = ms_niri_ws_worker_start();
 	st->gamma = ms_sys_gamma_worker_start();
 	st->icon_boot_id = g_timeout_add(ICON_BOOT_DELAY_MS,
@@ -347,6 +499,7 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 
 	start_ipc_server(st);
 	save_daemon_pid(st);
+	setup_rt_panel_signals(st);
 	st->cfg_mon = ms_theme_watch_settings(on_cfg_changed, st);
 	st->sig_usr1 = g_unix_signal_add(SIGUSR1, on_sig_usr1, st);
 	st->sig_hup = g_unix_signal_add(SIGHUP, on_sig_hup, st);
@@ -377,6 +530,8 @@ int ms_shell_daemon_run(const struct ms_config *cfg,
 		return 0;
 
 	st = g_new0(struct shell_daemon_state, 1);
+	st->rt_pipe[0] = -1;
+	st->rt_pipe[1] = -1;
 	st->cfg = *cfg;
 	st->pal = *pal;
 	ms_i18n_set_lang(st->cfg.ui_lang);

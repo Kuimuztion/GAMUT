@@ -4,6 +4,7 @@
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <inttypes.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +15,460 @@
 #include "icon_watch.h"
 #include "shell_ipc.h"
 
-#define IW_WORKERS	2
-#define IW_DEBOUNCE_MS	180
+#define IW_WORKERS		2
+#define IW_DEBOUNCE_MS		180
+#define IW_VERIFIED_FILE	"icon-verified.ini"
+#define IW_VERIFIED_VER		1
+
+/* ---------- 0. 持久化图标核验状态表 (icon-verified.ini) ---------- */
+
+static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
+{
+	const unsigned char *p = data;
+	size_t i;
+
+	for (i = 0; i < len; ++i) {
+		h ^= p[i];
+		h *= UINT64_C(1099511628211);
+	}
+	return h;
+}
+
+static void compute_cfg_sig(const struct ms_config *cfg,
+			    const struct ms_palette *pal,
+			    char *out, size_t cap)
+{
+	uint64_t h = UINT64_C(14695981039346656037);
+	int sz;
+
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	if (!cfg || !pal)
+		return;
+	sz = cfg->icon_out_size > 0 ? cfg->icon_out_size : MS_ICON_DEFAULT_SIZE;
+	h = fnv1a_mix(h, &sz, sizeof(sz));
+	h = fnv1a_mix(h, &cfg->icon_plate, sizeof(cfg->icon_plate));
+	if (cfg->icon_plate == MS_PLATE_MATERIAL) {
+		h = fnv1a_mix(h, &pal->dark, sizeof(pal->dark));
+		h = fnv1a_mix(h, &pal->primary, sizeof(pal->primary));
+		h = fnv1a_mix(h, &pal->primary_container,
+			      sizeof(pal->primary_container));
+		h = fnv1a_mix(h, &pal->surface_container_high,
+			      sizeof(pal->surface_container_high));
+	}
+	snprintf(out, cap, "%d|%d|%016" PRIx64, sz, (int)cfg->icon_plate, h);
+}
+
+static void compute_env_sig(char *out, size_t cap)
+{
+	char theme[128] = "";
+	char out_dir[MS_PATH_MAX] = "";
+	GPtrArray *dirs = ms_icon_collect_app_dirs();
+	uint64_t h = UINT64_C(14695981039346656037);
+	struct stat st;
+	guint i;
+
+	ms_icon_theme_detect(theme, sizeof(theme));
+	for (i = 0; i < dirs->len; ++i) {
+		const char *p = g_ptr_array_index(dirs, i);
+
+		h = fnv1a_mix(h, p, strlen(p));
+		if (stat(p, &st) == 0)
+			h = fnv1a_mix(h, &st.st_mtim, sizeof(st.st_mtim));
+	}
+	g_ptr_array_unref(dirs);
+	if (ms_icon_output_dir(out_dir, sizeof(out_dir)) == 0 &&
+	    stat(out_dir, &st) == 0)
+		h = fnv1a_mix(h, &st.st_mtim, sizeof(st.st_mtim));
+	snprintf(out, cap, "%s|%016" PRIx64, theme, h);
+}
+
+static int default_verified_path(char *buf, size_t cap)
+{
+	char dir[MS_PATH_MAX];
+	int ret = ms_config_dir(dir, sizeof(dir));
+	int n;
+
+	if (ret != 0)
+		return ret;
+	n = snprintf(buf, cap, "%s/%s", dir, IW_VERIFIED_FILE);
+	if (n < 0 || (size_t)n >= cap)
+		return -ENAMETOOLONG;
+	return 0;
+}
+
+void ms_icon_verified_init(struct ms_icon_verified_store *st)
+{
+	if (!st)
+		return;
+	memset(st, 0, sizeof(*st));
+	st->recs = g_hash_table_new_full(g_str_hash, g_str_equal,
+					 g_free, g_free);
+}
+
+void ms_icon_verified_destroy(struct ms_icon_verified_store *st)
+{
+	if (!st)
+		return;
+	g_clear_pointer(&st->recs, g_hash_table_destroy);
+	memset(st, 0, sizeof(*st));
+}
+
+void ms_icon_verified_clear(struct ms_icon_verified_store *st)
+{
+	if (!st)
+		return;
+	if (st->recs)
+		g_hash_table_remove_all(st->recs);
+	st->all_verified = false;
+	st->env_sig[0] = '\0';
+	st->cfg_sig[0] = '\0';
+}
+
+static bool parse_verified_line(const char *val,
+				struct ms_icon_verified_rec *rec)
+{
+	int ver = 0;
+	int man = 0;
+	int app = 0;
+	int chk = 0;
+	int shp = 0;
+	int rmod = 0;
+	int mod = 0;
+	int inp = 0;
+	int corp = 0;
+	char sig[32] = "";
+
+	if (!val || !rec)
+		return false;
+	if (sscanf(val, "%d|%d|%d|%d|%d|%d|%d|%d|%d|%31s",
+		   &ver, &man, &app, &chk, &shp, &rmod, &mod,
+		   &inp, &corp, sig) != 10)
+		return false;
+	if (chk < MS_ICON_CHK_PENDING || chk > MS_ICON_CHK_FAILED ||
+	    shp < MS_ICON_SHAPE_CIRCLE || shp > MS_ICON_SHAPE_BARE_LOGO ||
+	    rmod < MS_ICON_MODE_CROP_CIRCLE || rmod > MS_ICON_MODE_SCALE_ONLY ||
+	    mod < MS_ICON_MODE_CROP_CIRCLE || mod > MS_ICON_MODE_SCALE_ONLY)
+		return false;
+	if (inp < 0)
+		inp = 0;
+	if (inp > 100)
+		inp = 100;
+	if (corp < 0)
+		corp = 0;
+	if (corp > 100)
+		corp = 100;
+
+	memset(rec, 0, sizeof(*rec));
+	rec->verified = ver != 0;
+	rec->manual = man != 0;
+	rec->applied = app != 0;
+	rec->check_state = (enum ms_icon_check_state)chk;
+	rec->shape = (enum ms_icon_shape)shp;
+	rec->recommended = (enum ms_icon_mode)rmod;
+	rec->mode = (enum ms_icon_mode)mod;
+	rec->inside_pct = inp;
+	rec->corner_pct = corp;
+	snprintf(rec->sig, sizeof(rec->sig), "%s", sig);
+	return true;
+}
+
+int ms_icon_verified_load_from(const char *path,
+			       struct ms_icon_verified_store *st)
+{
+	GKeyFile *kf;
+	char **keys = NULL;
+	gsize len = 0;
+	gsize i;
+	int ver;
+
+	if (!path || !st)
+		return -EINVAL;
+	if (!st->recs)
+		ms_icon_verified_init(st);
+	else
+		ms_icon_verified_clear(st);
+
+	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR))
+		return 0;
+
+	kf = g_key_file_new();
+	if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+		g_key_file_free(kf);
+		return -EIO;
+	}
+
+	ver = g_key_file_get_integer(kf, "meta", "version", NULL);
+	if (ver != IW_VERIFIED_VER) {
+		g_key_file_free(kf);
+		return 0;
+	}
+	st->all_verified = g_key_file_get_boolean(kf, "meta",
+						  "all_verified", NULL);
+	{
+		char *es = g_key_file_get_string(kf, "meta", "env_sig", NULL);
+		char *cs = g_key_file_get_string(kf, "meta", "cfg_sig", NULL);
+
+		if (es) {
+			snprintf(st->env_sig, sizeof(st->env_sig), "%s", es);
+			g_free(es);
+		}
+		if (cs) {
+			snprintf(st->cfg_sig, sizeof(st->cfg_sig), "%s", cs);
+			g_free(cs);
+		}
+	}
+
+	keys = g_key_file_get_keys(kf, "verified", &len, NULL);
+	for (i = 0; keys && i < len; ++i) {
+		char *val = g_key_file_get_string(kf, "verified",
+						  keys[i], NULL);
+		struct ms_icon_verified_rec tmp;
+
+		if (val && parse_verified_line(val, &tmp)) {
+			struct ms_icon_verified_rec *copy =
+				g_new(struct ms_icon_verified_rec, 1);
+
+			*copy = tmp;
+			g_hash_table_replace(st->recs, g_strdup(keys[i]), copy);
+		}
+		g_free(val);
+	}
+	g_strfreev(keys);
+	g_key_file_free(kf);
+	return 0;
+}
+
+int ms_icon_verified_save_to(const char *path,
+			     const struct ms_icon_verified_store *st)
+{
+	GKeyFile *kf;
+	GHashTableIter iter;
+	gpointer k;
+	gpointer v;
+	char *dir;
+	char *data;
+	gsize len = 0;
+	gboolean ok;
+
+	if (!path || !st || !st->recs)
+		return -EINVAL;
+
+	kf = g_key_file_new();
+	g_key_file_set_integer(kf, "meta", "version", IW_VERIFIED_VER);
+	g_key_file_set_boolean(kf, "meta", "all_verified", st->all_verified);
+	g_key_file_set_string(kf, "meta", "env_sig", st->env_sig);
+	g_key_file_set_string(kf, "meta", "cfg_sig", st->cfg_sig);
+
+	g_hash_table_iter_init(&iter, st->recs);
+	while (g_hash_table_iter_next(&iter, &k, &v)) {
+		const char *id = k;
+		const struct ms_icon_verified_rec *r = v;
+		char line[128];
+
+		snprintf(line, sizeof(line),
+			 "%d|%d|%d|%d|%d|%d|%d|%d|%d|%s",
+			 r->verified ? 1 : 0, r->manual ? 1 : 0,
+			 r->applied ? 1 : 0, (int)r->check_state,
+			 (int)r->shape, (int)r->recommended, (int)r->mode,
+			 r->inside_pct, r->corner_pct,
+			 r->sig[0] != '\0' ? r->sig : "0");
+		g_key_file_set_string(kf, "verified", id, line);
+	}
+
+	dir = g_path_get_dirname(path);
+	g_mkdir_with_parents(dir, 0755);
+	g_free(dir);
+
+	data = g_key_file_to_data(kf, &len, NULL);
+	g_key_file_free(kf);
+	if (!data)
+		return -ENOMEM;
+	ok = g_file_set_contents(path, data, (gssize)len, NULL);
+	g_free(data);
+	return ok ? 0 : -EIO;
+}
+
+int ms_icon_verified_load(struct ms_icon_verified_store *st)
+{
+	char path[MS_PATH_MAX];
+	int ret;
+
+	if (!st)
+		return -EINVAL;
+	ret = default_verified_path(path, sizeof(path));
+	if (ret != 0)
+		return ret;
+	return ms_icon_verified_load_from(path, st);
+}
+
+int ms_icon_verified_save(const struct ms_icon_verified_store *st)
+{
+	char path[MS_PATH_MAX];
+	int ret;
+
+	if (!st)
+		return -EINVAL;
+	ret = default_verified_path(path, sizeof(path));
+	if (ret != 0)
+		return ret;
+	return ms_icon_verified_save_to(path, st);
+}
+
+bool ms_icon_verified_compute_sig(const struct ms_app_icon_entry *e,
+				  const struct ms_config *cfg,
+				  const struct ms_palette *pal,
+				  char *out, size_t cap)
+{
+	const char *src_p;
+	struct stat ss;
+	struct stat ds;
+	uint64_t h = UINT64_C(14695981039346656037);
+	int sz;
+	unsigned char out_tag;
+
+	if (!e || !cfg || !pal || !out || cap == 0)
+		return false;
+	out[0] = '\0';
+	src_p = e->orig_icon_path[0] != '\0' ? e->orig_icon_path : e->icon_path;
+	if (src_p[0] == '\0' || stat(src_p, &ss) != 0)
+		return false;
+
+	h = fnv1a_mix(h, src_p, strlen(src_p));
+	h = fnv1a_mix(h, &ss.st_mtim, sizeof(ss.st_mtim));
+	h = fnv1a_mix(h, &ss.st_size, sizeof(ss.st_size));
+	if (e->out_path[0] != '\0' && stat(e->out_path, &ds) == 0) {
+		out_tag = 'O';
+		h = fnv1a_mix(h, &out_tag, 1);
+		h = fnv1a_mix(h, &ds.st_mtim, sizeof(ds.st_mtim));
+		h = fnv1a_mix(h, &ds.st_size, sizeof(ds.st_size));
+	} else {
+		out_tag = 'N';
+		h = fnv1a_mix(h, &out_tag, 1);
+	}
+	sz = cfg->icon_out_size > 0 ? cfg->icon_out_size : MS_ICON_DEFAULT_SIZE;
+	h = fnv1a_mix(h, &sz, sizeof(sz));
+	h = fnv1a_mix(h, &cfg->icon_plate, sizeof(cfg->icon_plate));
+	if (cfg->icon_plate == MS_PLATE_MATERIAL) {
+		h = fnv1a_mix(h, &pal->dark, sizeof(pal->dark));
+		h = fnv1a_mix(h, &pal->primary, sizeof(pal->primary));
+		h = fnv1a_mix(h, &pal->primary_container,
+			      sizeof(pal->primary_container));
+		h = fnv1a_mix(h, &pal->surface_container_high,
+			      sizeof(pal->surface_container_high));
+	}
+	snprintf(out, cap, "%016" PRIx64, h);
+	return true;
+}
+
+static void hydrate_entry_from_rec(struct ms_app_icon_entry *e,
+				   const struct ms_icon_verified_rec *rec,
+				   bool out_exists)
+{
+	e->analyzed = true;
+	e->compliant = rec->check_state != MS_ICON_CHK_FAILED;
+	e->generated = out_exists;
+	e->manual = rec->manual;
+	e->check_state = rec->check_state;
+	e->info.shape = rec->shape;
+	e->info.recommended = rec->recommended;
+	e->mode = rec->mode;
+	e->info.inside_ratio = (double)rec->inside_pct / 100.0;
+	e->info.corner_ratio = (double)rec->corner_pct / 100.0;
+}
+
+bool ms_icon_verified_check_and_hydrate(
+	const struct ms_icon_verified_store *st,
+	struct ms_app_icon_entry *e,
+	const struct ms_config *cfg,
+	const struct ms_palette *pal,
+	bool auto_apply)
+{
+	const struct ms_icon_verified_rec *rec;
+	bool out_exists;
+	char sig[32];
+
+	if (!st || !st->recs || !e || !cfg || !pal || e->desktop_id[0] == '\0')
+		return false;
+	rec = g_hash_table_lookup(st->recs, e->desktop_id);
+	if (!rec || !rec->verified)
+		return false;
+
+	out_exists = e->out_path[0] != '\0' &&
+		     g_file_test(e->out_path, G_FILE_TEST_IS_REGULAR);
+	/* 用户在设置中手动调整/还原的图标永久锁定，后台巡检绝不覆盖 */
+	if (rec->manual) {
+		if (rec->applied && !out_exists)
+			return false;
+		hydrate_entry_from_rec(e, rec, out_exists);
+		return true;
+	}
+
+	if (!ms_icon_verified_compute_sig(e, cfg, pal, sig, sizeof(sig)) ||
+	    strcmp(rec->sig, sig) != 0)
+		return false;
+	if ((rec->check_state == MS_ICON_CHK_PASSED_OUT ||
+	     rec->check_state == MS_ICON_CHK_GENERATED) && !out_exists)
+		return false;
+	if (auto_apply && !e->applied &&
+	    rec->check_state != MS_ICON_CHK_PASSED_SRC &&
+	    rec->check_state != MS_ICON_CHK_FAILED)
+		return false;
+
+	hydrate_entry_from_rec(e, rec, out_exists);
+	return true;
+}
+
+static int ratio_to_pct(double r)
+{
+	int p = (int)lround(r * 100.0);
+
+	if (p < 0)
+		return 0;
+	if (p > 100)
+		return 100;
+	return p;
+}
+
+void ms_icon_verified_record(struct ms_icon_verified_store *st,
+			     const struct ms_app_icon_entry *e,
+			     const struct ms_config *cfg,
+			     const struct ms_palette *pal,
+			     bool manual)
+{
+	struct ms_icon_verified_rec *rec;
+	char sig[32] = "";
+
+	if (!st || !st->recs || !e || !cfg || !pal || e->desktop_id[0] == '\0')
+		return;
+	if (!ms_icon_verified_compute_sig(e, cfg, pal, sig, sizeof(sig))) {
+		if (!manual)
+			return;
+		snprintf(sig, sizeof(sig), "manual");
+	}
+	rec = g_new0(struct ms_icon_verified_rec, 1);
+	rec->verified = true;
+	rec->manual = manual;
+	rec->applied = e->applied;
+	rec->check_state = e->check_state;
+	rec->shape = e->info.shape;
+	rec->recommended = e->info.recommended;
+	rec->mode = e->mode;
+	rec->inside_pct = ratio_to_pct(e->info.inside_ratio);
+	rec->corner_pct = ratio_to_pct(e->info.corner_ratio);
+	snprintf(rec->sig, sizeof(rec->sig), "%s", sig);
+	g_hash_table_replace(st->recs, g_strdup(e->desktop_id), rec);
+}
+
+void ms_icon_verified_remove(struct ms_icon_verified_store *st,
+			     const char *desktop_id)
+{
+	if (!st || !st->recs || !desktop_id || desktop_id[0] == '\0')
+		return;
+	g_hash_table_remove(st->recs, desktop_id);
+	st->all_verified = false;
+}
 
 /* ---------- 1. 新应用高优抢占 + 常规续传双队列调度器 ---------- */
 
@@ -27,6 +480,8 @@ void ms_icon_sched_init(struct ms_icon_sched *s)
 	g_mutex_init(&s->lock);
 	s->known_ids = g_hash_table_new_full(g_str_hash, g_str_equal,
 					     g_free, NULL);
+	s->verified_ids = g_hash_table_new_full(g_str_hash, g_str_equal,
+						g_free, NULL);
 	s->entries_by_id = g_hash_table_new_full(g_str_hash, g_str_equal,
 						 g_free, g_free);
 	s->in_priority = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -46,11 +501,35 @@ void ms_icon_sched_destroy(struct ms_icon_sched *s)
 	if (s->normal_q)
 		g_queue_free_full(s->normal_q, g_free);
 	g_clear_pointer(&s->known_ids, g_hash_table_destroy);
+	g_clear_pointer(&s->verified_ids, g_hash_table_destroy);
 	g_clear_pointer(&s->entries_by_id, g_hash_table_destroy);
 	g_clear_pointer(&s->in_priority, g_hash_table_destroy);
 	g_clear_pointer(&s->in_normal, g_hash_table_destroy);
 	g_mutex_clear(&s->lock);
 	memset(s, 0, sizeof(*s));
+}
+
+void ms_icon_sched_set_verified(struct ms_icon_sched *s,
+				const char *desktop_id, bool verified)
+{
+	if (!s || !desktop_id || desktop_id[0] == '\0')
+		return;
+	g_mutex_lock(&s->lock);
+	if (verified)
+		g_hash_table_add(s->verified_ids, g_strdup(desktop_id));
+	else
+		g_hash_table_remove(s->verified_ids, desktop_id);
+	g_mutex_unlock(&s->lock);
+}
+
+void ms_icon_sched_clear_verified(struct ms_icon_sched *s)
+{
+	if (!s)
+		return;
+	g_mutex_lock(&s->lock);
+	if (s->verified_ids)
+		g_hash_table_remove_all(s->verified_ids);
+	g_mutex_unlock(&s->lock);
 }
 
 static void sched_store_entry_locked(struct ms_icon_sched *s,
@@ -97,17 +576,19 @@ int ms_icon_sched_sync(struct ms_icon_sched *s,
 
 			g_hash_table_add(s->known_ids, g_strdup(e->desktop_id));
 			sched_store_entry_locked(s, e);
-			sched_push_normal_locked(s, e->desktop_id);
+			if (!g_hash_table_contains(s->verified_ids,
+						   e->desktop_id))
+				sched_push_normal_locked(s, e->desktop_id);
 		}
 		s->initialized = true;
 		s->force_round = false;
 		s->round_done = 0;
 		s->round_total = g_queue_get_length(s->normal_q);
-		/* 首次全量建队完成，解锁返回 */
+		/* 首次建队完成（已锁定项跳过入队），解锁返回 */
 		goto out_unlock;
 	}
 
-	/* 仅在常规队列跑空时 30 秒周期才开启新一轮；绝不打断未完成队列 */
+	/* 仅在常规队列跑空时周期巡检才补入未锁定项，绝不打断未完成队列 */
 	start_new_round = refill_normal && g_queue_is_empty(s->normal_q);
 	if (start_new_round) {
 		s->force_round = false;
@@ -117,15 +598,19 @@ int ms_icon_sched_sync(struct ms_icon_sched *s,
 
 	for (i = 0; i < list->count; ++i) {
 		const struct ms_app_icon_entry *e = &list->items[i];
+		bool locked = g_hash_table_contains(s->verified_ids,
+						    e->desktop_id);
 
 		sched_store_entry_locked(s, e);
 		if (!g_hash_table_contains(s->known_ids, e->desktop_id)) {
 			/* 菜单出现新应用：压入高优队列立即抢占常规队列 */
 			g_hash_table_add(s->known_ids, g_strdup(e->desktop_id));
-			sched_push_priority_locked(s, e->desktop_id);
-			++new_cnt;
-			++s->new_detected;
-		} else if (start_new_round) {
+			if (!locked) {
+				sched_push_priority_locked(s, e->desktop_id);
+				++new_cnt;
+				++s->new_detected;
+			}
+		} else if (start_new_round && !locked) {
 			sched_push_normal_locked(s, e->desktop_id);
 		}
 	}
@@ -151,6 +636,7 @@ int ms_icon_sched_force_all(struct ms_icon_sched *s,
 
 	g_queue_clear_full(s->normal_q, g_free);
 	g_hash_table_remove_all(s->in_normal);
+	g_hash_table_remove_all(s->verified_ids);
 	s->initialized = true;
 	s->force_round = true;
 	s->round_done = 0;
@@ -234,6 +720,7 @@ void ms_icon_sched_stats(struct ms_icon_sched *s,
 	out->priority_pending = g_queue_get_length(s->priority_q);
 	out->normal_pending = g_queue_get_length(s->normal_q);
 	out->known_total = g_hash_table_size(s->known_ids);
+	out->verified_total = g_hash_table_size(s->verified_ids);
 	out->round_done = s->round_done;
 	out->round_total = s->round_total;
 	out->new_detected = s->new_detected;
@@ -249,6 +736,7 @@ struct ms_icon_watcher {
 	GMutex				state_lock;
 	GCond				wake_cond;
 	struct ms_icon_sched		sched;
+	struct ms_icon_verified_store	vstore;
 	struct ms_config		cfg;
 	struct ms_palette		pal;
 	struct ms_icon_theme_info	theme;
@@ -256,14 +744,15 @@ struct ms_icon_watcher {
 	ms_icon_watch_cb		cb;
 	void				*user_data;
 	GPtrArray			*monitors;
-	GHashTable			*verified_sigs;
 	guint				timer_id;
 	guint				debounce_id;
 	unsigned int			interval_sec;
 	int				scan_req;
 	bool				scanning;
 	bool				baseline_done;
+	bool				ui_hydrated;
 	bool				cfg_dirty;
+	bool				vstore_dirty;
 	char				last_env_sig[256];
 };
 
@@ -272,79 +761,11 @@ struct watch_event_msg {
 	struct ms_icon_watch_event	ev;
 };
 
-static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
-{
-	const unsigned char *p = data;
-	size_t i;
-
-	for (i = 0; i < len; ++i) {
-		h ^= p[i];
-		h *= UINT64_C(1099511628211);
-	}
-	return h;
-}
-
-static void compute_env_sig(char *out, size_t cap)
-{
-	char theme[128] = "";
-	char out_dir[MS_PATH_MAX] = "";
-	GPtrArray *dirs = ms_icon_collect_app_dirs();
-	uint64_t h = UINT64_C(14695981039346656037);
-	struct stat st;
-	guint i;
-
-	ms_icon_theme_detect(theme, sizeof(theme));
-	for (i = 0; i < dirs->len; ++i) {
-		const char *p = g_ptr_array_index(dirs, i);
-
-		h = fnv1a_mix(h, p, strlen(p));
-		if (stat(p, &st) == 0)
-			h = fnv1a_mix(h, &st.st_mtim, sizeof(st.st_mtim));
-	}
-	g_ptr_array_unref(dirs);
-	if (ms_icon_output_dir(out_dir, sizeof(out_dir)) == 0 &&
-	    stat(out_dir, &st) == 0)
-		h = fnv1a_mix(h, &st.st_mtim, sizeof(st.st_mtim));
-	snprintf(out, cap, "%s|%016" PRIx64, theme, h);
-}
-
-static bool compute_entry_sig(const struct ms_app_icon_entry *e,
-			      const struct ms_config *cfg,
-			      const struct ms_palette *pal,
-			      char *out, size_t cap)
-{
-	struct stat ss;
-	struct stat ds;
-	uint64_t h = UINT64_C(14695981039346656037);
-
-	if (e->icon_path[0] == '\0' || e->out_path[0] == '\0')
-		return false;
-	if (stat(e->icon_path, &ss) != 0 || stat(e->out_path, &ds) != 0)
-		return false;
-	h = fnv1a_mix(h, e->icon_path, strlen(e->icon_path));
-	h = fnv1a_mix(h, &ss.st_mtim, sizeof(ss.st_mtim));
-	h = fnv1a_mix(h, &ss.st_size, sizeof(ss.st_size));
-	h = fnv1a_mix(h, &ds.st_mtim, sizeof(ds.st_mtim));
-	h = fnv1a_mix(h, &ds.st_size, sizeof(ds.st_size));
-	h = fnv1a_mix(h, &cfg->icon_out_size, sizeof(cfg->icon_out_size));
-	h = fnv1a_mix(h, &cfg->icon_plate, sizeof(cfg->icon_plate));
-	if (cfg->icon_plate == MS_PLATE_MATERIAL) {
-		h = fnv1a_mix(h, &pal->dark, sizeof(pal->dark));
-		h = fnv1a_mix(h, &pal->primary, sizeof(pal->primary));
-		h = fnv1a_mix(h, &pal->primary_container,
-			      sizeof(pal->primary_container));
-		h = fnv1a_mix(h, &pal->surface_container_high,
-			      sizeof(pal->surface_container_high));
-	}
-	snprintf(out, cap, "%016" PRIx64, h);
-	return true;
-}
-
 static void watcher_unref(struct ms_icon_watcher *w)
 {
 	if (!w || !g_atomic_int_dec_and_test(&w->refcnt))
 		return;
-	g_clear_pointer(&w->verified_sigs, g_hash_table_destroy);
+	ms_icon_verified_destroy(&w->vstore);
 	ms_icon_sched_destroy(&w->sched);
 	g_cond_clear(&w->wake_cond);
 	g_mutex_clear(&w->state_lock);
@@ -392,33 +813,100 @@ static void wake_workers(struct ms_icon_watcher *w)
 	g_mutex_unlock(&w->state_lock);
 }
 
+static bool can_skip_full_scan(struct ms_icon_watcher *w, const char *env_sig,
+			       const char *cfg_sig, bool refill_normal,
+			       bool force_all)
+{
+	struct ms_icon_sched_stats st;
+	bool skip = false;
+
+	if (force_all)
+		return false;
+	g_mutex_lock(&w->state_lock);
+	if (w->baseline_done && !w->cfg_dirty && w->vstore.all_verified &&
+	    refill_normal && strcmp(w->last_env_sig, env_sig) == 0) {
+		skip = true;
+	} else if (!w->cb && !w->baseline_done && !w->cfg_dirty &&
+		   w->vstore.all_verified &&
+		   strcmp(w->vstore.env_sig, env_sig) == 0 &&
+		   strcmp(w->vstore.cfg_sig, cfg_sig) == 0) {
+		/* 后台常驻冷启快路径：磁盘已锁定全部完成且环境未变，免扫描 */
+		w->baseline_done = true;
+		snprintf(w->last_env_sig, sizeof(w->last_env_sig),
+			 "%s", env_sig);
+		skip = true;
+	}
+	g_mutex_unlock(&w->state_lock);
+	if (!skip)
+		return false;
+	ms_icon_sched_stats(&w->sched, &st);
+	return st.priority_pending == 0 && st.normal_pending == 0;
+}
+
+static void persist_all_verified_if_idle(struct ms_icon_watcher *w,
+					 const char *env_sig,
+					 const char *cfg_sig)
+{
+	struct ms_icon_sched_stats st;
+
+	ms_icon_sched_stats(&w->sched, &st);
+	g_mutex_lock(&w->state_lock);
+	if (st.priority_pending == 0 && st.normal_pending == 0) {
+		bool need_save = w->vstore_dirty || !w->vstore.all_verified ||
+				 strcmp(w->vstore.env_sig, env_sig) != 0 ||
+				 strcmp(w->vstore.cfg_sig, cfg_sig) != 0;
+
+		w->vstore.all_verified = true;
+		snprintf(w->vstore.env_sig, sizeof(w->vstore.env_sig),
+			 "%s", env_sig);
+		snprintf(w->vstore.cfg_sig, sizeof(w->vstore.cfg_sig),
+			 "%s", cfg_sig);
+		snprintf(w->last_env_sig, sizeof(w->last_env_sig),
+			 "%s", env_sig);
+		if (need_save) {
+			ms_icon_verified_save(&w->vstore);
+			w->vstore_dirty = false;
+		}
+	} else {
+		w->vstore.all_verified = false;
+	}
+	g_mutex_unlock(&w->state_lock);
+}
+
 static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
 				 bool force_all)
 {
 	struct ms_app_icon_list list;
 	struct ms_icon_theme_info tinfo;
+	struct ms_config cfg;
+	struct ms_palette pal;
 	char env_sig[256];
+	char cfg_sig[64];
+	bool do_apply;
+	bool want_hydrate_ui;
+	bool *hydrated = NULL;
 	int new_apps = 0;
+	size_t i;
+
+	g_mutex_lock(&w->state_lock);
+	cfg = w->cfg;
+	pal = w->pal;
+	do_apply = w->auto_apply;
+	want_hydrate_ui = w->cb != NULL && !w->ui_hydrated;
+	g_mutex_unlock(&w->state_lock);
 
 	compute_env_sig(env_sig, sizeof(env_sig));
-	/*
-	 * 30 秒常规巡检快路径：若应用目录、输出目录、系统图标主题及配置均无
-	 * 任何变化且双队列已空，直接跳过全盘主题树遍历与桌面文件重解析。
-	 */
-	if (refill_normal && !force_all && !w->cb) {
-		struct ms_icon_sched_stats st;
-		bool unchanged;
+	compute_cfg_sig(&cfg, &pal, cfg_sig, sizeof(cfg_sig));
+	if (can_skip_full_scan(w, env_sig, cfg_sig, refill_normal, force_all))
+		return;
 
+	if (force_all) {
 		g_mutex_lock(&w->state_lock);
-		unchanged = w->baseline_done && !w->cfg_dirty &&
-			    strcmp(w->last_env_sig, env_sig) == 0;
+		ms_icon_verified_clear(&w->vstore);
+		ms_icon_verified_save(&w->vstore);
+		w->vstore_dirty = false;
 		g_mutex_unlock(&w->state_lock);
-		if (unchanged) {
-			ms_icon_sched_stats(&w->sched, &st);
-			if (st.priority_pending == 0 &&
-			    st.normal_pending == 0)
-				return;
-		}
+		ms_icon_sched_clear_verified(&w->sched);
 	}
 
 	ms_icon_list_init(&list);
@@ -426,6 +914,23 @@ static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
 		ms_icon_list_destroy(&list);
 		return;
 	}
+
+	if (!force_all && list.count > 0) {
+		hydrated = g_new0(bool, list.count);
+		for (i = 0; i < list.count; ++i) {
+			struct ms_app_icon_entry *e = &list.items[i];
+			bool hit;
+
+			g_mutex_lock(&w->state_lock);
+			hit = ms_icon_verified_check_and_hydrate(
+				&w->vstore, e, &cfg, &pal, do_apply);
+			g_mutex_unlock(&w->state_lock);
+			ms_icon_sched_set_verified(&w->sched,
+						   e->desktop_id, hit);
+			hydrated[i] = hit;
+		}
+	}
+
 	g_mutex_lock(&w->state_lock);
 	w->theme = tinfo;
 	w->baseline_done = true;
@@ -438,7 +943,21 @@ static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
 	else
 		ms_icon_sched_sync(&w->sched, &list, refill_normal, &new_apps);
 
+	/* 设置页首次打开时，已锁定条目直接从磁盘状态回填，零像素解码秒开 */
+	if (want_hydrate_ui && hydrated) {
+		for (i = 0; i < list.count; ++i) {
+			if (hydrated[i])
+				post_watch_event(w, &list.items[i],
+						 true, false, 0);
+		}
+		g_mutex_lock(&w->state_lock);
+		w->ui_hydrated = true;
+		g_mutex_unlock(&w->state_lock);
+	}
+
+	g_free(hydrated);
 	ms_icon_list_destroy(&list);
+	persist_all_verified_if_idle(w, env_sig, cfg_sig);
 	ms_trim_heap();
 	wake_workers(w);
 	post_watch_event(w, NULL, false, new_apps > 0, new_apps);
@@ -467,40 +986,6 @@ static int take_pending_scan(struct ms_icon_watcher *w)
 	return req;
 }
 
-static bool is_entry_sig_verified(struct ms_icon_watcher *w,
-				  const struct ms_app_icon_entry *ent,
-				  const struct ms_config *cfg,
-				  const struct ms_palette *pal)
-{
-	char sig[32];
-	const char *prev;
-	bool hit = false;
-
-	if (!compute_entry_sig(ent, cfg, pal, sig, sizeof(sig)))
-		return false;
-	g_mutex_lock(&w->state_lock);
-	prev = g_hash_table_lookup(w->verified_sigs, ent->desktop_id);
-	hit = prev != NULL && strcmp(prev, sig) == 0;
-	g_mutex_unlock(&w->state_lock);
-	return hit;
-}
-
-static void record_entry_sig(struct ms_icon_watcher *w,
-			     const struct ms_app_icon_entry *ent,
-			     const struct ms_config *cfg,
-			     const struct ms_palette *pal)
-{
-	char sig[32];
-
-	if (!ent->compliant || !compute_entry_sig(ent, cfg, pal,
-						  sig, sizeof(sig)))
-		return;
-	g_mutex_lock(&w->state_lock);
-	g_hash_table_replace(w->verified_sigs, g_strdup(ent->desktop_id),
-			     g_strdup(sig));
-	g_mutex_unlock(&w->state_lock);
-}
-
 static gpointer watcher_worker_fn(gpointer data)
 {
 	struct ms_icon_watcher *w = data;
@@ -513,6 +998,7 @@ static gpointer watcher_worker_fn(gpointer data)
 		bool is_prio = false;
 		bool force = false;
 		bool do_apply;
+		bool skip_hit = false;
 		int sreq = take_pending_scan(w);
 
 		if (sreq > 0) {
@@ -526,6 +1012,18 @@ static gpointer watcher_worker_fn(gpointer data)
 		if (!ms_icon_sched_pop_next(&w->sched, &ent,
 					    &is_prio, &force)) {
 			if (did_work) {
+				char env_sig[256];
+				char cfg_sig[64];
+
+				g_mutex_lock(&w->state_lock);
+				cfg = w->cfg;
+				pal = w->pal;
+				g_mutex_unlock(&w->state_lock);
+				compute_env_sig(env_sig, sizeof(env_sig));
+				compute_cfg_sig(&cfg, &pal,
+						cfg_sig, sizeof(cfg_sig));
+				persist_all_verified_if_idle(w, env_sig,
+							     cfg_sig);
 				ms_trim_heap();
 				did_work = false;
 			}
@@ -543,13 +1041,15 @@ static gpointer watcher_worker_fn(gpointer data)
 		cfg = w->cfg;
 		pal = w->pal;
 		do_apply = w->auto_apply;
+		if (!force) {
+			skip_hit = ms_icon_verified_check_and_hydrate(
+				&w->vstore, &ent, &cfg, &pal, do_apply);
+		}
 		g_mutex_unlock(&w->state_lock);
 
-		if (!force && (!do_apply || ent.applied) &&
-		    is_entry_sig_verified(w, &ent, &cfg, &pal)) {
-			ent.compliant = true;
-			ent.generated = true;
-			ent.check_state = MS_ICON_CHK_PASSED_OUT;
+		if (skip_hit) {
+			ms_icon_sched_set_verified(&w->sched,
+						   ent.desktop_id, true);
 			post_watch_event(w, &ent, true, is_prio, 0);
 			continue;
 		}
@@ -558,7 +1058,12 @@ static gpointer watcher_worker_fn(gpointer data)
 		if (do_apply && ent.compliant && !ent.applied &&
 		    ent.check_state != MS_ICON_CHK_PASSED_SRC)
 			ms_icon_apply_desktop(&ent);
-		record_entry_sig(w, &ent, &cfg, &pal);
+
+		g_mutex_lock(&w->state_lock);
+		ms_icon_verified_record(&w->vstore, &ent, &cfg, &pal, false);
+		w->vstore_dirty = true;
+		g_mutex_unlock(&w->state_lock);
+		ms_icon_sched_set_verified(&w->sched, ent.desktop_id, true);
 		did_work = true;
 
 		post_watch_event(w, &ent, true, is_prio, 0);
@@ -656,8 +1161,8 @@ struct ms_icon_watcher *ms_icon_watcher_start(const struct ms_config *cfg,
 	w->refcnt = 1;
 	g_mutex_init(&w->state_lock);
 	g_cond_init(&w->wake_cond);
-	w->verified_sigs = g_hash_table_new_full(g_str_hash, g_str_equal,
-						 g_free, g_free);
+	ms_icon_verified_init(&w->vstore);
+	ms_icon_verified_load(&w->vstore);
 	ms_icon_sched_init(&w->sched);
 	w->cfg = *cfg;
 	w->pal = *pal;
@@ -734,6 +1239,117 @@ void ms_icon_watcher_update_cfg(struct ms_icon_watcher *w,
 	g_mutex_unlock(&w->state_lock);
 	if (interval_changed)
 		g_idle_add(on_reschedule_timer_idle, w);
+}
+
+void ms_icon_watcher_mark_manual(struct ms_icon_watcher *w,
+				 const struct ms_app_icon_entry *entry,
+				 const struct ms_config *cfg,
+				 const struct ms_palette *pal)
+{
+	char env_sig[256];
+	char cfg_sig[64];
+
+	if (!entry || !cfg || !pal || entry->desktop_id[0] == '\0')
+		return;
+	compute_env_sig(env_sig, sizeof(env_sig));
+	compute_cfg_sig(cfg, pal, cfg_sig, sizeof(cfg_sig));
+
+	if (!w) {
+		struct ms_icon_verified_store tmp;
+
+		ms_icon_verified_init(&tmp);
+		ms_icon_verified_load(&tmp);
+		ms_icon_verified_record(&tmp, entry, cfg, pal, true);
+		snprintf(tmp.env_sig, sizeof(tmp.env_sig), "%s", env_sig);
+		snprintf(tmp.cfg_sig, sizeof(tmp.cfg_sig), "%s", cfg_sig);
+		ms_icon_verified_save(&tmp);
+		ms_icon_verified_destroy(&tmp);
+		return;
+	}
+
+	g_mutex_lock(&w->state_lock);
+	ms_icon_verified_record(&w->vstore, entry, cfg, pal, true);
+	snprintf(w->vstore.env_sig, sizeof(w->vstore.env_sig), "%s", env_sig);
+	snprintf(w->vstore.cfg_sig, sizeof(w->vstore.cfg_sig), "%s", cfg_sig);
+	snprintf(w->last_env_sig, sizeof(w->last_env_sig), "%s", env_sig);
+	ms_icon_verified_save(&w->vstore);
+	w->vstore_dirty = false;
+	g_mutex_unlock(&w->state_lock);
+	ms_icon_sched_set_verified(&w->sched, entry->desktop_id, true);
+}
+
+void ms_icon_watcher_sync_entries(struct ms_icon_watcher *w,
+				  const struct ms_app_icon_list *list,
+				  const struct ms_config *cfg,
+				  const struct ms_palette *pal,
+				  bool force_manual)
+{
+	char env_sig[256];
+	char cfg_sig[64];
+	size_t i;
+
+	if (!list || !cfg || !pal || list->count == 0)
+		return;
+	compute_env_sig(env_sig, sizeof(env_sig));
+	compute_cfg_sig(cfg, pal, cfg_sig, sizeof(cfg_sig));
+
+	if (!w) {
+		struct ms_icon_verified_store tmp;
+
+		ms_icon_verified_init(&tmp);
+		ms_icon_verified_load(&tmp);
+		for (i = 0; i < list->count; ++i) {
+			const struct ms_app_icon_entry *e = &list->items[i];
+
+			if (!e->analyzed)
+				continue;
+			ms_icon_verified_record(&tmp, e, cfg, pal,
+						force_manual || e->manual);
+		}
+		snprintf(tmp.env_sig, sizeof(tmp.env_sig), "%s", env_sig);
+		snprintf(tmp.cfg_sig, sizeof(tmp.cfg_sig), "%s", cfg_sig);
+		ms_icon_verified_save(&tmp);
+		ms_icon_verified_destroy(&tmp);
+		return;
+	}
+
+	g_mutex_lock(&w->state_lock);
+	for (i = 0; i < list->count; ++i) {
+		const struct ms_app_icon_entry *e = &list->items[i];
+
+		if (!e->analyzed)
+			continue;
+		ms_icon_verified_record(&w->vstore, e, cfg, pal,
+					force_manual || e->manual);
+	}
+	snprintf(w->vstore.env_sig, sizeof(w->vstore.env_sig), "%s", env_sig);
+	snprintf(w->vstore.cfg_sig, sizeof(w->vstore.cfg_sig), "%s", cfg_sig);
+	snprintf(w->last_env_sig, sizeof(w->last_env_sig), "%s", env_sig);
+	ms_icon_verified_save(&w->vstore);
+	w->vstore_dirty = false;
+	g_mutex_unlock(&w->state_lock);
+	for (i = 0; i < list->count; ++i) {
+		if (list->items[i].analyzed)
+			ms_icon_sched_set_verified(
+				&w->sched, list->items[i].desktop_id, true);
+	}
+}
+
+void ms_icon_watcher_reload_verified(struct ms_icon_watcher *w)
+{
+	char env_sig[256];
+
+	if (!w || g_atomic_int_get(&w->stopped))
+		return;
+	compute_env_sig(env_sig, sizeof(env_sig));
+	g_mutex_lock(&w->state_lock);
+	ms_icon_verified_load(&w->vstore);
+	w->vstore_dirty = false;
+	if (w->vstore.all_verified &&
+	    strcmp(w->vstore.env_sig, env_sig) == 0)
+		snprintf(w->last_env_sig, sizeof(w->last_env_sig),
+			 "%s", env_sig);
+	g_mutex_unlock(&w->state_lock);
 }
 
 void ms_icon_watcher_force_rescan(struct ms_icon_watcher *w)

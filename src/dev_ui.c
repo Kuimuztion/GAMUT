@@ -393,14 +393,9 @@ static gboolean on_spawn_daemon_timer(gpointer data)
 {
 	struct dev_ui_state *st = data;
 	char self[MS_PATH_MAX];
-	ssize_t n;
 	char *argv[3];
 
-	n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-	if (n > 0 && (size_t)n < sizeof(self))
-		self[n] = '\0';
-	else
-		snprintf(self, sizeof(self), "%s", MS_APP_NAME);
+	ms_self_exe_path(self, sizeof(self), false);
 	argv[0] = self;
 	argv[1] = (char *)"--shell-daemon";
 	argv[2] = NULL;
@@ -773,8 +768,8 @@ static void build_log_group(GtkWidget *body, struct dev_ui_state *st)
 	st->log_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
-				       GTK_POLICY_AUTOMATIC,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL,
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_size_request(scr, -1, 200);
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scr), tv);
 
@@ -822,7 +817,7 @@ GtkWidget *ms_dev_ui_create(GtkWindow *parent_win,
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scr),
 				       GTK_POLICY_NEVER,
-				       GTK_POLICY_AUTOMATIC);
+				       GTK_POLICY_EXTERNAL);
 	gtk_widget_set_vexpand(scr, TRUE);
 	gtk_widget_set_margin_end(body, 6);
 	gtk_widget_set_margin_bottom(body, 10);
@@ -845,6 +840,16 @@ GtkWidget *ms_dev_ui_create(GtkWindow *parent_win,
 	return scr;
 }
 
+static gboolean on_dev_first_check_idle(gpointer data)
+{
+	struct dev_ui_state *st = data;
+
+	if (st && !st->destroyed)
+		run_health_check(st);
+	dev_unref(st);
+	return G_SOURCE_REMOVE;
+}
+
 void ms_dev_ui_on_enter(GtkWidget *page)
 {
 	struct dev_ui_state *st;
@@ -852,8 +857,8 @@ void ms_dev_ui_on_enter(GtkWidget *page)
 	if (!page)
 		return;
 	st = g_object_get_data(G_OBJECT(page), "dev-ui-state");
-	if (!st || st->checked_once)
+	if (!st || st->destroyed || st->checked_once)
 		return;
 	st->checked_once = true;
-	run_health_check(st);
+	g_idle_add(on_dev_first_check_idle, dev_ref(st));
 }

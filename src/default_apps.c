@@ -467,40 +467,48 @@ static GDesktopAppInfo *load_desktop_by_id(const char *desktop_id)
 	return dinfo;
 }
 
-static GAppInfo *query_mimeapps_default(const char *mime)
+static GKeyFile *open_mimeapps_keyfile(void)
 {
 	char *path = g_build_filename(g_get_user_config_dir(),
 				      "mimeapps.list", NULL);
 	GKeyFile *kf = g_key_file_new();
-	char *val = NULL;
+
+	if (!g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+		g_key_file_free(kf);
+		kf = NULL;
+	}
+	g_free(path);
+	return kf;
+}
+
+static GAppInfo *query_mimeapps_default_kf(GKeyFile *kf, const char *mime)
+{
+	char *val;
 	GDesktopAppInfo *dinfo = NULL;
 
-	if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
-		val = g_key_file_get_string(kf, "Default Applications",
-					    mime, NULL);
-		if (val) {
-			char *semi = strchr(val, ';');
+	if (!kf || !mime)
+		return NULL;
+	val = g_key_file_get_string(kf, "Default Applications", mime, NULL);
+	if (val) {
+		char *semi = strchr(val, ';');
 
-			if (semi)
-				*semi = '\0';
-			g_strstrip(val);
-			if (val[0] != '\0')
-				dinfo = load_desktop_by_id(val);
-		}
+		if (semi)
+			*semi = '\0';
+		g_strstrip(val);
+		if (val[0] != '\0')
+			dinfo = load_desktop_by_id(val);
+		g_free(val);
 	}
-	g_free(val);
-	g_key_file_free(kf);
-	g_free(path);
 	return dinfo ? G_APP_INFO(dinfo) : NULL;
 }
 
-static GAppInfo *query_current_default(enum ms_defapp_cat cat)
+static GAppInfo *query_current_default_kf(GKeyFile *kf, enum ms_defapp_cat cat)
 {
 	const char *const *probes = cat_specs[cat].probes;
 	int i;
 
 	for (i = 0; probes && probes[i]; ++i) {
-		GAppInfo *def = query_mimeapps_default(probes[i]);
+		GAppInfo *def = query_mimeapps_default_kf(kf, probes[i]);
 
 		if (def)
 			return def;
@@ -511,8 +519,19 @@ static GAppInfo *query_current_default(enum ms_defapp_cat cat)
 	return NULL;
 }
 
-static void scan_user_custom_apps(enum ms_defapp_cat cat,
-				  struct ms_defapp_list *list)
+static GAppInfo *query_current_default(enum ms_defapp_cat cat)
+{
+	GKeyFile *kf = open_mimeapps_keyfile();
+	GAppInfo *def = query_current_default_kf(kf, cat);
+
+	if (kf)
+		g_key_file_free(kf);
+	return def;
+}
+
+static void scan_user_custom_apps_all(struct ms_defapp_list *lists,
+				      enum ms_defapp_cat only_cat,
+				      bool all_cats)
 {
 	char *dir = g_build_filename(g_get_user_data_dir(), "applications",
 				     NULL);
@@ -526,6 +545,7 @@ static void scan_user_custom_apps(enum ms_defapp_cat cat,
 	while ((name = g_dir_read_name(d)) != NULL) {
 		char *full;
 		GDesktopAppInfo *di;
+		int c;
 
 		if (!g_str_has_prefix(name, MS_CUSTOM_PREFIX) ||
 		    !g_str_has_suffix(name, ".desktop"))
@@ -535,30 +555,29 @@ static void scan_user_custom_apps(enum ms_defapp_cat cat,
 		g_free(full);
 		if (!di)
 			continue;
-		if (is_custom_for_cat(di, cat))
-			list_append_app(list, G_APP_INFO(di));
+		if (all_cats) {
+			for (c = 0; c < MS_DEFAPP_COUNT; ++c) {
+				enum ms_defapp_cat cat = (enum ms_defapp_cat)c;
+
+				if (is_custom_for_cat(di, cat))
+					list_append_app(&lists[c],
+							G_APP_INFO(di));
+			}
+		} else if (is_custom_for_cat(di, only_cat)) {
+			list_append_app(lists, G_APP_INFO(di));
+		}
 		g_object_unref(di);
 	}
 	g_dir_close(d);
 	g_free(dir);
 }
 
-int ms_defapp_scan(enum ms_defapp_cat cat, struct ms_defapp_list *list)
+static GHashTable *build_visible_alias_map(GList *all)
 {
-	GList *all;
+	GHashTable *vis_map = g_hash_table_new_full(g_str_hash, g_str_equal,
+						    g_free, NULL);
 	GList *l;
-	GHashTable *vis_map;
-	GAppInfo *def_app;
-	char active_id[MS_ICON_ID_MAX];
 
-	if (!cat_valid(cat) || !list)
-		return -EINVAL;
-	ms_defapp_list_destroy(list);
-	ms_defapp_list_init(list);
-	active_id[0] = '\0';
-
-	all = g_app_info_get_all();
-	vis_map = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	for (l = all; l; l = l->next) {
 		GAppInfo *a = l->data;
 		char *key;
@@ -573,25 +592,17 @@ int ms_defapp_scan(enum ms_defapp_cat cat, struct ms_defapp_list *list)
 		else
 			g_free(key);
 	}
+	return vis_map;
+}
 
-	for (l = all; l; l = l->next) {
-		GAppInfo *a = l->data;
-		GAppInfo *target = a;
+static void finalize_cat_list(enum ms_defapp_cat cat,
+			      struct ms_defapp_list *list,
+			      GHashTable *vis_map, GKeyFile *mime_kf)
+{
+	GAppInfo *def_app = query_current_default_kf(mime_kf, cat);
+	char active_id[MS_ICON_ID_MAX];
 
-		if (!matches_category(a, cat))
-			continue;
-		if (!g_app_info_should_show(a) &&
-		    !(G_IS_DESKTOP_APP_INFO(a) &&
-		      is_custom_for_cat(G_DESKTOP_APP_INFO(a), cat))) {
-			target = resolve_visible_alias(a, vis_map);
-			if (!target)
-				continue;
-		}
-		list_append_app(list, target);
-	}
-	scan_user_custom_apps(cat, list);
-
-	def_app = query_current_default(cat);
+	active_id[0] = '\0';
 	if (def_app) {
 		GAppInfo *target = def_app;
 
@@ -608,13 +619,88 @@ int ms_defapp_scan(enum ms_defapp_cat cat, struct ms_defapp_list *list)
 		}
 		g_object_unref(def_app);
 	}
-
 	if (list->count > 1)
 		qsort(list->items, list->count, sizeof(list->items[0]),
 		      cmp_entry_name);
 	if (active_id[0] != '\0')
 		list->active_idx = list_find_id(list, active_id);
+}
 
+static void collect_app_into_cat(GAppInfo *a, enum ms_defapp_cat cat,
+				 GHashTable *vis_map,
+				 struct ms_defapp_list *list)
+{
+	GAppInfo *target = a;
+
+	if (!matches_category(a, cat))
+		return;
+	if (!g_app_info_should_show(a) &&
+	    !(G_IS_DESKTOP_APP_INFO(a) &&
+	      is_custom_for_cat(G_DESKTOP_APP_INFO(a), cat))) {
+		target = resolve_visible_alias(a, vis_map);
+		if (!target)
+			return;
+	}
+	list_append_app(list, target);
+}
+
+int ms_defapp_scan(enum ms_defapp_cat cat, struct ms_defapp_list *list)
+{
+	GList *all;
+	GList *l;
+	GHashTable *vis_map;
+	GKeyFile *mime_kf;
+
+	if (!cat_valid(cat) || !list)
+		return -EINVAL;
+	ms_defapp_list_destroy(list);
+	ms_defapp_list_init(list);
+
+	all = g_app_info_get_all();
+	vis_map = build_visible_alias_map(all);
+	mime_kf = open_mimeapps_keyfile();
+	for (l = all; l; l = l->next)
+		collect_app_into_cat(l->data, cat, vis_map, list);
+	scan_user_custom_apps_all(list, cat, false);
+	finalize_cat_list(cat, list, vis_map, mime_kf);
+
+	if (mime_kf)
+		g_key_file_free(mime_kf);
+	g_hash_table_unref(vis_map);
+	g_list_free_full(all, g_object_unref);
+	return 0;
+}
+
+int ms_defapp_scan_all(struct ms_defapp_list lists[MS_DEFAPP_COUNT])
+{
+	GList *all;
+	GList *l;
+	GHashTable *vis_map;
+	GKeyFile *mime_kf;
+	int c;
+
+	if (!lists)
+		return -EINVAL;
+	for (c = 0; c < MS_DEFAPP_COUNT; ++c) {
+		ms_defapp_list_destroy(&lists[c]);
+		ms_defapp_list_init(&lists[c]);
+	}
+
+	all = g_app_info_get_all();
+	vis_map = build_visible_alias_map(all);
+	mime_kf = open_mimeapps_keyfile();
+	for (l = all; l; l = l->next) {
+		for (c = 0; c < MS_DEFAPP_COUNT; ++c)
+			collect_app_into_cat(l->data, (enum ms_defapp_cat)c,
+					     vis_map, &lists[c]);
+	}
+	scan_user_custom_apps_all(lists, MS_DEFAPP_BROWSER, true);
+	for (c = 0; c < MS_DEFAPP_COUNT; ++c)
+		finalize_cat_list((enum ms_defapp_cat)c, &lists[c],
+				  vis_map, mime_kf);
+
+	if (mime_kf)
+		g_key_file_free(mime_kf);
 	g_hash_table_unref(vis_map);
 	g_list_free_full(all, g_object_unref);
 	return 0;

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+#include <errno.h>
+#include <fcntl.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
@@ -10,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "dock.h"
@@ -19,12 +23,17 @@
 #include "shell_ipc.h"
 #include "theme_css.h"
 #include "thumbs.h"
+#include "win_key.h"
 
-#define DOCK_APP_ID	MS_APP_ID ".dock"
-#define DOCK_POLL_MS	600
-#define DOCK_TEX_SZ	72
-#define DOCK_ROW_GAP	4
-#define DOCK_DRAG_SCALE	1.05
+#define DOCK_APP_ID		MS_APP_ID ".dock"
+#define DOCK_POLL_MS		600
+#define DOCK_NIRI_RECONN_MS	1000
+#define DOCK_NIRI_BUF_LIMIT	(4 * 1024 * 1024)
+#define DOCK_TEX_SZ		72
+#define DOCK_ROW_GAP		4
+#define DOCK_DRAG_SCALE		1.05
+#define DOCK_AUTOHIDE_LEAVE_MS	320U
+#define DOCK_AUTOHIDE_IDLE_MS	900U
 
 struct dock_btn_anim {
 	double	slot_x;
@@ -35,18 +44,27 @@ struct dock_btn_anim {
 
 struct dock_state {
 	GtkWidget			*win;
+	GtkWidget			*sensor_win;
 	GtkWidget			*root;
 	GtkCssProvider			*css;
 	GtkWidget			*row;
 	GtkWidget			*empty_lbl;
+	struct ms_winkey_mon		*winkey;
 	GHashTable			*icon_map;
 	GHashTable			*tex_cache;
 	GHashTable			*last_focused;
+	GHashTable			*miss_refreshed;
 	GPtrArray			*windows;
+	struct ms_dock_win		*niri_wins;
+	size_t				niri_n_wins;
 	struct ms_dock_group_list	groups;
 	struct ms_dock_order		order;
 	GCancellable			*cancellable;
 	GThread				*map_thread;
+	GString				*niri_ev_buf;
+	int				niri_ev_fd;
+	guint				niri_ev_src;
+	guint				niri_reconn_id;
 	uint64_t			last_sig;
 	size_t				rendered_count;
 	int				last_icon_sz;
@@ -55,6 +73,8 @@ struct dock_state {
 	guint				deferred_id;
 	guint				suppress_id;
 	guint				reload_id;
+	guint				hide_timer_id;
+	guint				anim_reveal_id;
 	guint				anim_tick_id;
 	guint				sig_usr2;
 	guint				sig_term;
@@ -81,11 +101,20 @@ struct dock_state {
 	bool				pending_force;
 	bool				is_niri;
 	bool				poll_inflight;
+	bool				map_inflight;
+	bool				map_retry_needed;
 	bool				embedded;
 	bool				destroyed;
+	bool				dock_visible;
+	bool				pointer_inside;
+	bool				summoned;
+	bool				mode_initialized;
+	enum ms_dock_mode		applied_mode;
 	struct ms_config		cfg;
 	struct ms_palette		pal;
 };
+
+static void maybe_schedule_autohide(struct dock_state *st);
 
 /* ---------- 0. 支持 GPU 平滑位移动画与顶层悬浮绘制的自定义图标行 ---------- */
 
@@ -425,11 +454,18 @@ static GHashTable *build_dock_icon_map(void)
 
 static void render_dock_windows(struct dock_state *st, GPtrArray *fresh,
 				bool force);
+static void start_icon_map_async(struct dock_state *st);
 
 static gboolean on_icon_map_ready(gpointer data)
 {
 	struct icon_map_job *job = data;
 	struct dock_state *st = job->st;
+
+	if (st->map_thread) {
+		g_thread_join(st->map_thread);
+		st->map_thread = NULL;
+	}
+	st->map_inflight = false;
 
 	if (!st->destroyed && st->win) {
 		g_clear_pointer(&st->icon_map, g_hash_table_destroy);
@@ -442,6 +478,10 @@ static gboolean on_icon_map_ready(gpointer data)
 
 			render_dock_windows(st, copy, true);
 			g_ptr_array_unref(copy);
+		}
+		if (st->map_retry_needed) {
+			st->map_retry_needed = false;
+			start_icon_map_async(st);
 		}
 	}
 	if (job->map)
@@ -463,6 +503,14 @@ static gpointer icon_map_worker(gpointer data)
 
 static void start_icon_map_async(struct dock_state *st)
 {
+	if (!st || st->destroyed)
+		return;
+	if (st->map_inflight) {
+		st->map_retry_needed = true;
+		return;
+	}
+	st->map_inflight = true;
+	st->map_retry_needed = false;
 	st->map_thread = g_thread_new("ms-dock-imap", icon_map_worker, st);
 }
 
@@ -521,119 +569,23 @@ static const char *lookup_window_icon(GHashTable *map, const char *app_id,
 	return res;
 }
 
-/* ---------- 2. 异步枚举真实已打开桌面窗口（绝不阻塞主循环） ---------- */
-
-static bool should_skip_window(const char *app_id, const char *title)
-{
-	if (title[0] == '\0')
-		return true;
-	if (g_ascii_strcasecmp(app_id, "plasmashell") == 0 ||
-	    g_ascii_strcasecmp(app_id, "xwaylandvideobridge") == 0 ||
-	    g_ascii_strcasecmp(app_id, "fcitx") == 0 ||
-	    g_ascii_strcasecmp(app_id, "fcitx5") == 0 ||
-	    g_ascii_strcasecmp(app_id, "ibus-ui-gtk3") == 0 ||
-	    g_ascii_strcasecmp(app_id, "krunner") == 0 ||
-	    g_ascii_strcasecmp(app_id, "ksplashqml") == 0 ||
-	    g_ascii_strcasecmp(app_id, "waybar") == 0 ||
-	    g_ascii_strcasecmp(app_id, DOCK_APP_ID) == 0 ||
-	    strstr(app_id, "material-shell.dock") != NULL ||
-	    strcmp(title, "Material Shell 任务栏") == 0)
-		return true;
-	return false;
-}
-
-static bool extract_json_str(const char *obj, const char *key,
-			     char *buf, size_t cap)
-{
-	char pat[64];
-	const char *p;
-	size_t i = 0;
-
-	snprintf(pat, sizeof(pat), "\"%s\":", key);
-	p = strstr(obj, pat);
-	if (!p)
-		return false;
-	p += strlen(pat);
-	while (*p == ' ' || *p == '\t')
-		++p;
-	if (*p != '"')
-		return false;
-	++p;
-	while (*p && *p != '"' && i + 1 < cap) {
-		if (*p == '\\' && p[1] != '\0')
-			++p;
-		buf[i++] = *p++;
-	}
-	buf[i] = '\0';
-	return true;
-}
-
-static const char *find_matching_brace(const char *start)
-{
-	const char *p = start;
-	int depth = 0;
-	bool in_str = false;
-
-	for (; *p; ++p) {
-		if (in_str) {
-			if (*p == '\\' && p[1] != '\0')
-				++p;
-			else if (*p == '"')
-				in_str = false;
-			continue;
-		}
-		if (*p == '"') {
-			in_str = true;
-		} else if (*p == '{') {
-			++depth;
-		} else if (*p == '}') {
-			--depth;
-			if (depth == 0)
-				return p;
-		}
-	}
-	return NULL;
-}
+/* ---------- 2. Niri 实时 EventStream 监听与窗口列表解析 ---------- */
 
 static void parse_niri_windows_json(const char *json, GPtrArray *out)
 {
-	const char *p = json;
+	struct ms_dock_win *wins = NULL;
+	size_t n = 0;
+	size_t i;
 
-	if (!json)
+	if (ms_dock_niri_parse_windows(json, &wins, &n) != 0)
 		return;
-	while ((p = strchr(p, '{')) != NULL) {
-		const char *end = find_matching_brace(p);
-		char *obj;
-		const char *idp;
-		struct ms_dock_win *w;
+	for (i = 0; i < n; ++i) {
+		struct ms_dock_win *w = g_new(struct ms_dock_win, 1);
 
-		if (!end)
-			break;
-		obj = g_strndup(p, (gsize)(end - p + 1));
-		p = end + 1;
-
-		idp = strstr(obj, "\"id\":");
-		if (!idp) {
-			g_free(obj);
-			continue;
-		}
-		w = g_new0(struct ms_dock_win, 1);
-		snprintf(w->id, sizeof(w->id), "%ld",
-			 strtol(idp + 5, NULL, 10));
-		extract_json_str(obj, "app_id", w->app_id, sizeof(w->app_id));
-		extract_json_str(obj, "title", w->title, sizeof(w->title));
-		w->focused = strstr(obj, "\"is_focused\":true") != NULL ||
-			     strstr(obj, "\"is_focused\": true") != NULL;
-		g_free(obj);
-
-		if (should_skip_window(w->app_id, w->title)) {
-			g_free(w);
-			continue;
-		}
-		if (w->title[0] == '\0')
-			snprintf(w->title, sizeof(w->title), "%s", w->app_id);
+		*w = wins[i];
 		g_ptr_array_add(out, w);
 	}
+	free(wins);
 }
 
 static char *run_cmd_stdout(char **argv)
@@ -695,7 +647,8 @@ static void fetch_windows_kdotool(GPtrArray *out)
 	for (i = 0; ids[i] && cls[i] && nam[i]; ++i) {
 		struct ms_dock_win *w;
 
-		if (ids[i][0] == '\0' || should_skip_window(cls[i], nam[i]))
+		if (ids[i][0] == '\0' ||
+		    ms_dock_should_skip_window(cls[i], nam[i]))
 			continue;
 		w = g_new0(struct ms_dock_win, 1);
 		snprintf(w->id, sizeof(w->id), "%s", ids[i]);
@@ -836,7 +789,7 @@ static gboolean quick_poll_cb(gpointer data)
 
 static void schedule_quick_poll(struct dock_state *st, guint delay_ms)
 {
-	if (st->destroyed)
+	if (st->destroyed || st->niri_ev_fd >= 0)
 		return;
 	if (st->quick_poll_id)
 		g_source_remove(st->quick_poll_id);
@@ -932,8 +885,10 @@ static void on_dock_popover_closed(GtkPopover *pop, gpointer data)
 	if (st && st->open_popovers > 0)
 		--st->open_popovers;
 	gtk_widget_unparent(GTK_WIDGET(pop));
-	if (st && !st->destroyed)
+	if (st && !st->destroyed) {
 		schedule_deferred_refresh(st);
+		maybe_schedule_autohide(st);
+	}
 }
 
 static GtkWidget *make_session_button(struct dock_state *st, GtkWidget *pop,
@@ -994,7 +949,7 @@ static void append_group_sessions(struct dock_state *st, GtkWidget *box,
 
 		gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
 					       GTK_POLICY_NEVER,
-					       GTK_POLICY_AUTOMATIC);
+					       GTK_POLICY_EXTERNAL);
 		gtk_scrolled_window_set_propagate_natural_width(
 			GTK_SCROLLED_WINDOW(sw), TRUE);
 		gtk_scrolled_window_set_propagate_natural_height(
@@ -1239,6 +1194,7 @@ static gboolean on_dock_anim_tick(GtkWidget *w, GdkFrameClock *clock,
 			st->settle_btn = NULL;
 			dock_row_set_raised(st->row, NULL);
 			schedule_deferred_refresh(st);
+			maybe_schedule_autohide(st);
 		}
 		return G_SOURCE_REMOVE;
 	}
@@ -1325,8 +1281,10 @@ static void finish_row_drag(struct dock_state *st)
 	}
 	if (moved && !st->destroyed)
 		commit_reordered_row(st);
-	if (!st->destroyed)
+	if (!st->destroyed) {
 		schedule_deferred_refresh(st);
+		maybe_schedule_autohide(st);
+	}
 }
 
 static void on_row_drag_begin(GtkGestureDrag *g, double start_x,
@@ -1508,6 +1466,12 @@ static GtkWidget *make_dock_icon(struct dock_state *st,
 	if (!path && grp->count > 0)
 		path = lookup_window_icon(st->icon_map, grp->app_id,
 					  grp->wins[0].title);
+	if (!path && st->icon_map && st->miss_refreshed &&
+	    grp->app_id[0] != '\0' &&
+	    !g_hash_table_contains(st->miss_refreshed, grp->app_id)) {
+		g_hash_table_add(st->miss_refreshed, g_strdup(grp->app_id));
+		start_icon_map_async(st);
+	}
 	tex = get_cached_texture(st, path);
 	if (tex) {
 		img = gtk_image_new_from_paintable(GDK_PAINTABLE(tex));
@@ -1607,13 +1571,14 @@ static void commit_dock_size_now(struct dock_state *st)
 		}
 	}
 	gtk_widget_set_size_request(st->root, -1, st->cfg.dock_height);
-	/* 强制 GTK4 与 gtk4-layer-shell 立即重算并提交新尺寸，无需鼠标悬停 */
+	/* 强制 GTK4 与 gtk4-layer-shell 立即重算尺寸，仅在显示态提交呈现 */
 	gtk_window_set_default_size(GTK_WINDOW(st->win), -1, -1);
 	gtk_widget_queue_resize(st->row);
 	gtk_widget_queue_resize(st->root);
 	gtk_widget_queue_resize(st->win);
 	gtk_widget_queue_draw(st->win);
-	gtk_window_present(GTK_WINDOW(st->win));
+	if (st->dock_visible)
+		gtk_window_present(GTK_WINDOW(st->win));
 }
 
 static void render_dock_windows(struct dock_state *st, GPtrArray *fresh,
@@ -1721,6 +1686,452 @@ static gboolean poll_dock_windows(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+static bool start_niri_event_stream(struct dock_state *st);
+
+static void sync_niri_wins_to_dock(struct dock_state *st)
+{
+	GPtrArray *fresh;
+	size_t i;
+
+	if (st->destroyed)
+		return;
+	fresh = g_ptr_array_new_with_free_func(g_free);
+	for (i = 0; i < st->niri_n_wins; ++i) {
+		struct ms_dock_win *w = g_new(struct ms_dock_win, 1);
+
+		*w = st->niri_wins[i];
+		g_ptr_array_add(fresh, w);
+	}
+	render_dock_windows(st, fresh, false);
+	g_ptr_array_unref(fresh);
+}
+
+static void close_niri_event_stream(struct dock_state *st)
+{
+	if (st->niri_ev_src) {
+		g_source_remove(st->niri_ev_src);
+		st->niri_ev_src = 0;
+	}
+	if (st->niri_ev_fd >= 0) {
+		close(st->niri_ev_fd);
+		st->niri_ev_fd = -1;
+	}
+	if (st->niri_ev_buf)
+		g_string_truncate(st->niri_ev_buf, 0);
+}
+
+static gboolean on_niri_ev_reconnect(gpointer data)
+{
+	struct dock_state *st = data;
+
+	if (st->destroyed) {
+		st->niri_reconn_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	if (start_niri_event_stream(st)) {
+		st->niri_reconn_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+static void schedule_niri_reconnect(struct dock_state *st)
+{
+	if (st->destroyed)
+		return;
+	if (!st->poll_id)
+		st->poll_id = g_timeout_add(DOCK_POLL_MS,
+					    poll_dock_windows, st);
+	if (!st->niri_reconn_id)
+		st->niri_reconn_id = g_timeout_add(DOCK_NIRI_RECONN_MS,
+						   on_niri_ev_reconnect, st);
+}
+
+static bool write_all_fd(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(fd, buf + off, len - off);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (n == 0)
+			return false;
+		off += (size_t)n;
+	}
+	return true;
+}
+
+static gboolean on_niri_ev_io(gint fd, GIOCondition cond, gpointer data)
+{
+	struct dock_state *st = data;
+	char tmp[8192];
+	bool any_changed = false;
+	bool broken = false;
+
+	if (st->destroyed || fd != st->niri_ev_fd)
+		return G_SOURCE_REMOVE;
+
+	for (;;) {
+		ssize_t n = read(fd, tmp, sizeof(tmp));
+
+		if (n > 0) {
+			g_string_append_len(st->niri_ev_buf, tmp, n);
+			if (st->niri_ev_buf->len > DOCK_NIRI_BUF_LIMIT) {
+				broken = true;
+				break;
+			}
+			continue;
+		}
+		if (n == 0) {
+			broken = true;
+			break;
+		}
+		if (errno == EINTR)
+			continue;
+		if (errno != EAGAIN && errno != EWOULDBLOCK)
+			broken = true;
+		break;
+	}
+
+	while (st->niri_ev_buf->len > 0) {
+		char *nl = memchr(st->niri_ev_buf->str, '\n',
+				  st->niri_ev_buf->len);
+		gsize line_len;
+
+		if (!nl)
+			break;
+		line_len = (gsize)(nl - st->niri_ev_buf->str);
+		*nl = '\0';
+		if (ms_dock_niri_apply_event(st->niri_ev_buf->str,
+					     &st->niri_wins,
+					     &st->niri_n_wins))
+			any_changed = true;
+		g_string_erase(st->niri_ev_buf, 0, (gssize)(line_len + 1));
+	}
+
+	if (any_changed)
+		sync_niri_wins_to_dock(st);
+
+	if (broken || (cond & (G_IO_HUP | G_IO_ERR))) {
+		st->niri_ev_src = 0;
+		close_niri_event_stream(st);
+		schedule_niri_reconnect(st);
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+static bool start_niri_event_stream(struct dock_state *st)
+{
+	static const char req[] = "\"EventStream\"\n";
+	const char *sock_path = g_getenv("NIRI_SOCKET");
+	struct sockaddr_un addr;
+	int fd;
+	int flags;
+
+	if (!sock_path || sock_path[0] == '\0' ||
+	    strlen(sock_path) >= sizeof(addr.sun_path))
+		return false;
+
+	close_niri_event_stream(st);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return false;
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+	    !write_all_fd(fd, req, sizeof(req) - 1)) {
+		close(fd);
+		return false;
+	}
+
+	flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return false;
+	}
+
+	st->niri_ev_fd = fd;
+	st->niri_ev_src = g_unix_fd_add(fd, G_IO_IN | G_IO_HUP | G_IO_ERR,
+					on_niri_ev_io, st);
+	if (st->poll_id) {
+		g_source_remove(st->poll_id);
+		st->poll_id = 0;
+	}
+	if (st->quick_poll_id) {
+		g_source_remove(st->quick_poll_id);
+		st->quick_poll_id = 0;
+	}
+	return true;
+}
+
+/* ---------- 6. 任务栏三模式与单按 Win 键呼出/收回 ---------- */
+
+static void cancel_hide_timer(struct dock_state *st)
+{
+	if (st->hide_timer_id) {
+		g_source_remove(st->hide_timer_id);
+		st->hide_timer_id = 0;
+	}
+}
+
+static void cancel_reveal_anim(struct dock_state *st)
+{
+	if (st->anim_reveal_id) {
+		g_source_remove(st->anim_reveal_id);
+		st->anim_reveal_id = 0;
+	}
+}
+
+static void dock_collapse(struct dock_state *st)
+{
+	if (st->destroyed || !st->win)
+		return;
+	cancel_hide_timer(st);
+	cancel_reveal_anim(st);
+	st->dock_visible = false;
+	st->summoned = false;
+	st->pointer_inside = false;
+	if (st->root)
+		gtk_widget_remove_css_class(st->root, "ms-dock-entering");
+	gtk_widget_set_visible(st->win, FALSE);
+	if (st->sensor_win) {
+		bool show_sensor = st->applied_mode == MS_DOCK_AUTOHIDE;
+
+		gtk_widget_set_visible(st->sensor_win, show_sensor);
+	}
+}
+
+static gboolean on_autohide_timeout(gpointer data)
+{
+	struct dock_state *st = data;
+
+	st->hide_timer_id = 0;
+	if (st->destroyed || st->applied_mode != MS_DOCK_AUTOHIDE ||
+	    !st->dock_visible)
+		return G_SOURCE_REMOVE;
+	if (st->summoned || st->pointer_inside || st->drag_btn ||
+	    st->settle_btn || st->open_popovers > 0)
+		return G_SOURCE_REMOVE;
+	dock_collapse(st);
+	return G_SOURCE_REMOVE;
+}
+
+static void schedule_autohide_collapse(struct dock_state *st, guint delay_ms)
+{
+	if (st->destroyed || st->applied_mode != MS_DOCK_AUTOHIDE)
+		return;
+	cancel_hide_timer(st);
+	st->hide_timer_id = g_timeout_add(delay_ms, on_autohide_timeout, st);
+}
+
+static void maybe_schedule_autohide(struct dock_state *st)
+{
+	if (!st || st->destroyed)
+		return;
+	if (st->applied_mode != MS_DOCK_AUTOHIDE || !st->dock_visible)
+		return;
+	if (st->summoned || st->pointer_inside || st->drag_btn ||
+	    st->settle_btn || st->open_popovers > 0)
+		return;
+	schedule_autohide_collapse(st, DOCK_AUTOHIDE_LEAVE_MS);
+}
+
+static gboolean on_dock_reveal_anim(gpointer data)
+{
+	struct dock_state *st = data;
+
+	st->anim_reveal_id = 0;
+	if (!st->destroyed && st->root)
+		gtk_widget_remove_css_class(st->root, "ms-dock-entering");
+	return G_SOURCE_REMOVE;
+}
+
+static void dock_reveal(struct dock_state *st, bool by_hotkey)
+{
+	if (st->destroyed || !st->win)
+		return;
+	cancel_hide_timer(st);
+	cancel_reveal_anim(st);
+	if (st->sensor_win)
+		gtk_widget_set_visible(st->sensor_win, FALSE);
+	if (gtk_layer_is_supported() && st->applied_mode != MS_DOCK_ALWAYS) {
+		gtk_layer_set_layer(GTK_WINDOW(st->win),
+				    GTK_LAYER_SHELL_LAYER_OVERLAY);
+		gtk_layer_set_exclusive_zone(GTK_WINDOW(st->win), 0);
+	}
+	st->dock_visible = true;
+	st->summoned = by_hotkey;
+	if (st->root) {
+		gtk_widget_add_css_class(st->root, "ms-dock-entering");
+		st->anim_reveal_id = g_timeout_add(16, on_dock_reveal_anim, st);
+	}
+	gtk_widget_set_visible(st->win, TRUE);
+	commit_dock_size_now(st);
+	/* 贴底滑出后若指针迅速移开未进入任务栏，兜底自动收起 */
+	if (st->applied_mode == MS_DOCK_AUTOHIDE && !by_hotkey)
+		schedule_autohide_collapse(st, DOCK_AUTOHIDE_IDLE_MS);
+}
+
+static void dock_toggle_by_hotkey(struct dock_state *st)
+{
+	if (!st || st->destroyed)
+		return;
+	if (st->applied_mode == MS_DOCK_ALWAYS)
+		return;
+	if (st->dock_visible)
+		dock_collapse(st);
+	else
+		dock_reveal(st, true);
+}
+
+static void on_winkey_tap(void *data)
+{
+	dock_toggle_by_hotkey(data);
+}
+
+static void on_sensor_enter(GtkEventControllerMotion *ctrl,
+			    double x, double y, gpointer data)
+{
+	struct dock_state *st = data;
+
+	(void)ctrl;
+	(void)x;
+	(void)y;
+	if (st->destroyed || st->applied_mode != MS_DOCK_AUTOHIDE)
+		return;
+	if (!st->dock_visible)
+		dock_reveal(st, false);
+}
+
+static void on_dock_root_enter(GtkEventControllerMotion *ctrl,
+			       double x, double y, gpointer data)
+{
+	struct dock_state *st = data;
+
+	(void)ctrl;
+	(void)x;
+	(void)y;
+	st->pointer_inside = true;
+	cancel_hide_timer(st);
+}
+
+static void on_dock_root_leave(GtkEventControllerMotion *ctrl, gpointer data)
+{
+	struct dock_state *st = data;
+
+	(void)ctrl;
+	st->pointer_inside = false;
+	maybe_schedule_autohide(st);
+}
+
+static void ensure_sensor_window(struct dock_state *st)
+{
+	GtkWidget *sw;
+	GtkWidget *strip;
+	GtkEventController *motion;
+
+	if (st->sensor_win || !gtk_layer_is_supported())
+		return;
+	sw = gtk_window_new();
+	gtk_window_set_title(GTK_WINDOW(sw), "Material Shell Dock Sensor");
+	gtk_window_set_decorated(GTK_WINDOW(sw), FALSE);
+	gtk_window_set_resizable(GTK_WINDOW(sw), FALSE);
+	gtk_widget_add_css_class(sw, "ms-dock-sensor");
+
+	gtk_layer_init_for_window(GTK_WINDOW(sw));
+	gtk_layer_set_layer(GTK_WINDOW(sw), GTK_LAYER_SHELL_LAYER_OVERLAY);
+	gtk_layer_set_namespace(GTK_WINDOW(sw), "material-shell-dock-sensor");
+	gtk_layer_set_anchor(GTK_WINDOW(sw), GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
+	gtk_layer_set_anchor(GTK_WINDOW(sw), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+	gtk_layer_set_anchor(GTK_WINDOW(sw), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+	gtk_layer_set_exclusive_zone(GTK_WINDOW(sw), 0);
+	gtk_layer_set_keyboard_mode(GTK_WINDOW(sw),
+				    GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+
+	strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_widget_add_css_class(strip, "ms-dock-sensor-strip");
+	gtk_widget_set_size_request(strip, -1, 3);
+	gtk_widget_set_hexpand(strip, TRUE);
+	motion = gtk_event_controller_motion_new();
+	g_signal_connect(motion, "enter", G_CALLBACK(on_sensor_enter), st);
+	gtk_widget_add_controller(strip, motion);
+
+	gtk_window_set_child(GTK_WINDOW(sw), strip);
+	gtk_widget_set_visible(sw, FALSE);
+	st->sensor_win = sw;
+}
+
+static void sync_winkey_monitor(struct dock_state *st, bool want)
+{
+	if (want && !st->winkey) {
+		st->winkey = ms_winkey_mon_start(on_winkey_tap, st);
+	} else if (!want && st->winkey) {
+		ms_winkey_mon_stop(st->winkey);
+		st->winkey = NULL;
+	}
+}
+
+static void apply_dock_mode(struct dock_state *st, bool force)
+{
+	enum ms_dock_mode mode = st->cfg.dock_mode;
+
+	if (st->destroyed || !st->win)
+		return;
+	if (st->mode_initialized && !force && mode == st->applied_mode)
+		return;
+
+	st->mode_initialized = true;
+	st->applied_mode = mode;
+	cancel_hide_timer(st);
+	cancel_reveal_anim(st);
+
+	if (mode == MS_DOCK_ALWAYS) {
+		sync_winkey_monitor(st, false);
+		if (st->sensor_win)
+			gtk_widget_set_visible(st->sensor_win, FALSE);
+		if (gtk_layer_is_supported()) {
+			gtk_layer_set_layer(GTK_WINDOW(st->win),
+					    GTK_LAYER_SHELL_LAYER_TOP);
+			gtk_layer_set_margin(GTK_WINDOW(st->win),
+					     GTK_LAYER_SHELL_EDGE_BOTTOM, 6);
+			gtk_layer_auto_exclusive_zone_enable(
+				GTK_WINDOW(st->win));
+		}
+		if (st->root)
+			gtk_widget_remove_css_class(st->root,
+						    "ms-dock-entering");
+		st->dock_visible = true;
+		st->summoned = false;
+		gtk_widget_set_visible(st->win, TRUE);
+		gtk_window_present(GTK_WINDOW(st->win));
+		return;
+	}
+
+	/* 自动收起 / 永远隐藏：零独占区，不挤压工作区窗口 */
+	if (gtk_layer_is_supported()) {
+		gtk_layer_set_layer(GTK_WINDOW(st->win),
+				    GTK_LAYER_SHELL_LAYER_OVERLAY);
+		gtk_layer_set_margin(GTK_WINDOW(st->win),
+				     GTK_LAYER_SHELL_EDGE_BOTTOM, 6);
+		gtk_layer_set_exclusive_zone(GTK_WINDOW(st->win), 0);
+	}
+	if (mode == MS_DOCK_AUTOHIDE)
+		ensure_sensor_window(st);
+	else if (st->sensor_win)
+		gtk_widget_set_visible(st->sensor_win, FALSE);
+
+	sync_winkey_monitor(st, true);
+	dock_collapse(st);
+}
+
 static gboolean apply_dock_reload(gpointer data)
 {
 	struct dock_state *st = data;
@@ -1732,6 +2143,7 @@ static gboolean apply_dock_reload(gpointer data)
 	ms_palette_generate(&st->cfg, &st->pal);
 	if (st->css)
 		ms_theme_css_apply(st->css, &st->pal, st->cfg.font_family);
+	apply_dock_mode(st, false);
 	/* 毫秒级原位更新高度与图标大小，绝不在主线程全盘重扫图标库 */
 	commit_dock_size_now(st);
 	return G_SOURCE_REMOVE;
@@ -1781,6 +2193,11 @@ static void on_dock_destroy(GtkWidget *w, gpointer data)
 		g_source_remove(st->poll_id);
 		st->poll_id = 0;
 	}
+	if (st->niri_reconn_id) {
+		g_source_remove(st->niri_reconn_id);
+		st->niri_reconn_id = 0;
+	}
+	close_niri_event_stream(st);
 	if (st->quick_poll_id) {
 		g_source_remove(st->quick_poll_id);
 		st->quick_poll_id = 0;
@@ -1796,6 +2213,15 @@ static void on_dock_destroy(GtkWidget *w, gpointer data)
 	if (st->reload_id) {
 		g_source_remove(st->reload_id);
 		st->reload_id = 0;
+	}
+	cancel_hide_timer(st);
+	cancel_reveal_anim(st);
+	sync_winkey_monitor(st, false);
+	if (st->sensor_win) {
+		GtkWidget *sw = st->sensor_win;
+
+		st->sensor_win = NULL;
+		gtk_window_destroy(GTK_WINDOW(sw));
 	}
 	if (st->anim_tick_id && st->row) {
 		gtk_widget_remove_tick_callback(st->row, st->anim_tick_id);
@@ -1826,7 +2252,15 @@ static void on_dock_destroy(GtkWidget *w, gpointer data)
 	ms_dock_group_list_destroy(&st->groups);
 	ms_dock_order_destroy(&st->order);
 	g_clear_pointer(&st->last_focused, g_hash_table_destroy);
+	g_clear_pointer(&st->miss_refreshed, g_hash_table_destroy);
 	g_clear_pointer(&st->windows, g_ptr_array_unref);
+	free(st->niri_wins);
+	st->niri_wins = NULL;
+	st->niri_n_wins = 0;
+	if (st->niri_ev_buf) {
+		g_string_free(st->niri_ev_buf, TRUE);
+		st->niri_ev_buf = NULL;
+	}
 	g_clear_pointer(&st->tex_cache, g_hash_table_destroy);
 	g_clear_pointer(&st->icon_map, g_hash_table_destroy);
 }
@@ -1854,11 +2288,15 @@ static void init_dock_window(GtkApplication *app, struct dock_state *st)
 	GtkWidget *root = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
 
 	st->is_niri = g_getenv("NIRI_SOCKET") != NULL;
+	st->niri_ev_fd = -1;
+	st->niri_ev_buf = g_string_sized_new(4096);
 	st->cancellable = g_cancellable_new();
 	st->tex_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
 					      g_free, g_object_unref);
 	st->last_focused = g_hash_table_new_full(g_str_hash, g_str_equal,
 						 g_free, g_free);
+	st->miss_refreshed = g_hash_table_new_full(g_str_hash, g_str_equal,
+						   g_free, NULL);
 	ms_dock_group_list_init(&st->groups);
 	ms_dock_order_init(&st->order);
 	ms_dock_order_load(&st->order);
@@ -1898,6 +2336,15 @@ static void init_dock_window(GtkApplication *app, struct dock_state *st)
 	st->root = root;
 	gtk_widget_add_css_class(root, "ms-dock-root");
 	gtk_widget_set_size_request(root, -1, st->cfg.dock_height);
+	{
+		GtkEventController *mot = gtk_event_controller_motion_new();
+
+		g_signal_connect(mot, "enter",
+				 G_CALLBACK(on_dock_root_enter), st);
+		g_signal_connect(mot, "leave",
+				 G_CALLBACK(on_dock_root_leave), st);
+		gtk_widget_add_controller(root, mot);
+	}
 	st->row = dock_row_new(DOCK_ROW_GAP);
 	attach_row_drag_controller(st);
 	st->empty_lbl = gtk_label_new("当前无运行窗口");
@@ -1909,15 +2356,23 @@ static void init_dock_window(GtkApplication *app, struct dock_state *st)
 	gtk_window_set_child(GTK_WINDOW(st->win), root);
 
 	start_icon_map_async(st);
-	poll_dock_windows(st);
-	st->poll_id = g_timeout_add(DOCK_POLL_MS, poll_dock_windows, st);
+	if (st->is_niri) {
+		if (!start_niri_event_stream(st)) {
+			poll_dock_windows(st);
+			schedule_niri_reconnect(st);
+		}
+	} else {
+		poll_dock_windows(st);
+		st->poll_id = g_timeout_add(DOCK_POLL_MS,
+					    poll_dock_windows, st);
+	}
 	if (!st->embedded) {
 		st->sig_usr2 = g_unix_signal_add(SIGUSR2, on_dock_sigusr2, st);
 		st->sig_term = g_unix_signal_add(SIGTERM, on_dock_sigterm, st);
 		st->sig_int = g_unix_signal_add(SIGINT, on_dock_sigterm, st);
 		st->cfg_mon = ms_theme_watch_settings(schedule_dock_reload, st);
 	}
-	gtk_window_present(GTK_WINDOW(st->win));
+	apply_dock_mode(st, true);
 }
 
 static void on_dock_activate(GtkApplication *app, gpointer data)
@@ -1954,7 +2409,29 @@ void ms_dock_apply_reload(struct ms_dock_handle *h,
 		return;
 	h->st->cfg = *cfg;
 	h->st->pal = *pal;
+	apply_dock_mode(h->st, false);
 	commit_dock_size_now(h->st);
+}
+
+void ms_dock_toggle_visible(struct ms_dock_handle *h)
+{
+	if (!h || !h->st || h->st->destroyed)
+		return;
+	dock_toggle_by_hotkey(h->st);
+}
+
+bool ms_dock_try_toggle_daemon(void)
+{
+	return ms_shell_ipc_send("dock:toggle");
+}
+
+void ms_dock_refresh_icons(struct ms_dock_handle *h)
+{
+	if (!h || !h->st || h->st->destroyed)
+		return;
+	if (h->st->miss_refreshed)
+		g_hash_table_remove_all(h->st->miss_refreshed);
+	start_icon_map_async(h->st);
 }
 
 void ms_dock_detach(struct ms_dock_handle *h)
