@@ -65,6 +65,27 @@ int ms_render_deploy_user(const struct ms_config *cfg,
 			  const struct ms_palette *pal);
 
 /*
+ * ms_render_app_icon_svg - 获取内嵌的 Material Shell 应用矢量图标 SVG 文本
+ *
+ * 返回值: 静态只读的 NUL 结尾 UTF-8 SVG 字符串，调用方无需释放。
+ * 线程安全: 是。
+ */
+const char *ms_render_app_icon_svg(void);
+
+/*
+ * ms_render_ensure_self_icon - 幂等同步应用 SVG 图标与 .desktop 到用户目录
+ *
+ * 将内嵌 Material 3 齿轮 SVG 写入
+ * $XDG_DATA_HOME/icons/hicolor/scalable/apps/<MS_APP_ID>.svg；若系统与用户
+ * 目录均未安装 <MS_APP_ID>.desktop，则自动写入用户目录并指向当前可执行文件，
+ * 使未执行 make install 时任务栏 (Dock)、应用启动器与 GTK4 窗口均正常显图。
+ *
+ * 返回值: 0 成功；负 errno 失败。
+ * 线程安全: 否。
+ */
+int ms_render_ensure_self_icon(void);
+
+/*
  * ms_is_niri_session - 检测当前进程是否运行在真实或嵌套 Niri 会话中
  *
  * 返回值: true 环境变量 NIRI_SOCKET 非空；false 非 Niri 会话。

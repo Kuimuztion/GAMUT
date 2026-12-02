@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "app_icon_svg.h"
 #include "keybinds.h"
 #include "render.h"
 #include "shell_ipc.h"
@@ -1189,6 +1190,88 @@ int ms_render_apply(const struct ms_config *cfg, const struct ms_palette *pal)
 	return ms_render_all_to(gen_dir, cfg, pal);
 }
 
+const char *ms_render_app_icon_svg(void)
+{
+	return (const char *)ms_app_icon_svg_bytes;
+}
+
+static bool file_matches_text(const char *path, const char *want)
+{
+	char *cur = NULL;
+	gsize len = 0;
+	bool eq;
+
+	if (!g_file_get_contents(path, &cur, &len, NULL))
+		return false;
+	eq = (len == strlen(want) && memcmp(cur, want, len) == 0);
+	g_free(cur);
+	return eq;
+}
+
+int ms_render_ensure_self_icon(void)
+{
+	const char *data_dir = g_get_user_data_dir();
+	const char *svg = ms_render_app_icon_svg();
+	char svg_path[MS_PATH_MAX];
+	char desk_path[MS_PATH_MAX];
+	char cache_png[MS_PATH_MAX];
+	char bin_path[MS_PATH_MAX];
+	bool svg_changed = false;
+	bool sys_desk;
+	int ret;
+
+	ret = join_path(svg_path, sizeof(svg_path), data_dir,
+			"icons/hicolor/scalable/apps/" MS_APP_ID ".svg");
+	if (ret != 0)
+		return ret;
+	if (!file_matches_text(svg_path, svg)) {
+		ret = write_text_file(svg_path, svg);
+		if (ret != 0)
+			return ret;
+		svg_changed = true;
+	}
+
+	if (svg_changed &&
+	    join_path(cache_png, sizeof(cache_png), data_dir,
+		      "icons/" MS_APP_NAME "/" MS_APP_ID ".png") == 0)
+		unlink(cache_png);
+
+	ret = join_path(desk_path, sizeof(desk_path), data_dir,
+			"applications/" MS_APP_ID ".desktop");
+	if (ret != 0)
+		return ret;
+	sys_desk = g_file_test("/usr/share/applications/" MS_APP_ID ".desktop",
+			       G_FILE_TEST_IS_REGULAR) ||
+		   g_file_test("/usr/local/share/applications/"
+			       MS_APP_ID ".desktop", G_FILE_TEST_IS_REGULAR);
+	if (g_file_test(desk_path, G_FILE_TEST_IS_REGULAR) || sys_desk)
+		return 0;
+
+	resolve_self_binary(bin_path, sizeof(bin_path));
+	{
+		GString *d = g_string_new(NULL);
+
+		g_string_append_printf(d,
+			"[Desktop Entry]\n"
+			"Name=Material Shell\n"
+			"GenericName=Waybar & Niri Material 3 Settings\n"
+			"Comment=Configure Android 17 / Material 3 "
+			"Waybar & Niri theme\n"
+			"Exec=%s\n"
+			"Icon=%s\n"
+			"Terminal=false\n"
+			"Type=Application\n"
+			"Categories=Settings;DesktopSettings;GTK;\n"
+			"Keywords=waybar;niri;material;android;theme;\n"
+			"StartupNotify=true\n"
+			"StartupWMClass=%s\n",
+			bin_path, MS_APP_ID, MS_APP_ID);
+		ret = write_text_file(desk_path, d->str);
+		g_string_free(d, TRUE);
+	}
+	return ret;
+}
+
 int ms_render_deploy_user(const struct ms_config *cfg,
 			  const struct ms_palette *pal)
 {
@@ -1200,6 +1283,8 @@ int ms_render_deploy_user(const struct ms_config *cfg,
 
 	if (!cfg || !pal)
 		return -EINVAL;
+
+	ms_render_ensure_self_icon();
 
 	/* 部署到 ~/.config/waybar 始终面向真实 Niri，强制启用原生 niri 模块 */
 	niri_copy = *cfg;

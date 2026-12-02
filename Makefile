@@ -16,7 +16,9 @@ GAMMA_SRC := $(GEN_DIR)/wlr-gamma-control-unstable-v1-client-protocol.c
 SHOT_XML := protocols/wlr-screencopy-unstable-v1.xml
 SHOT_HDR := $(GEN_DIR)/wlr-screencopy-unstable-v1-client-protocol.h
 SHOT_SRC := $(GEN_DIR)/wlr-screencopy-unstable-v1-client-protocol.c
-PROTO_HDRS := $(GAMMA_HDR) $(SHOT_HDR)
+ICON_SVG := data/$(APP_ID).svg
+ICON_HDR := $(GEN_DIR)/app_icon_svg.h
+PROTO_HDRS := $(GAMMA_HDR) $(SHOT_HDR) $(ICON_HDR)
 
 CORE_SRCS := src/config.c src/i18n.c src/palette.c src/render.c src/icons.c \
 	src/icon_watch.c src/niri_ws.c src/thumbs.c src/sys_ctrl.c \
@@ -63,6 +65,12 @@ $(SHOT_HDR): $(SHOT_XML)
 $(SHOT_SRC): $(SHOT_XML)
 	@mkdir -p $(GEN_DIR)
 	wayland-scanner private-code $< $@
+
+$(ICON_HDR): $(ICON_SVG)
+	@mkdir -p $(GEN_DIR)
+	@printf '/* Auto-generated from %s */\nstatic const unsigned char ms_app_icon_svg_bytes[] = {\n' "$<" > $@
+	@od -An -tx1 -v "$<" | awk '{ printf "\t"; for (i = 1; i <= NF; i++) printf "0x%s,", $$i; printf "\n" }' >> $@
+	@printf '\t0x00\n};\n' >> $@
 
 build/rel/gamma_proto.o: $(GAMMA_SRC) $(GAMMA_HDR)
 	@mkdir -p build/rel

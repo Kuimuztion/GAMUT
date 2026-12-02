@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
 #include <errno.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gtk/gtk.h>
 #include <stdio.h>
 #include <string.h>
@@ -1518,12 +1519,39 @@ static GtkWidget *make_nav_button(struct ms_app_state *st, int idx,
 	return btn;
 }
 
+static GtkWidget *make_brand_logo_widget(void)
+{
+	const char *svg = ms_render_app_icon_svg();
+	GInputStream *stream;
+	GdkPixbuf *pb;
+	GdkTexture *tex;
+	GtkWidget *img;
+
+	stream = g_memory_input_stream_new_from_data(svg, (gssize)strlen(svg),
+						     NULL);
+	pb = gdk_pixbuf_new_from_stream_at_scale(stream, 80, 80, TRUE,
+						 NULL, NULL);
+	g_object_unref(stream);
+	if (!pb)
+		return make_micon("settings", 20);
+	G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+	tex = gdk_texture_new_for_pixbuf(pb);
+	G_GNUC_END_IGNORE_DEPRECATIONS
+	g_object_unref(pb);
+	if (!tex)
+		return make_micon("settings", 20);
+	img = gtk_image_new_from_paintable(GDK_PAINTABLE(tex));
+	g_object_unref(tex);
+	gtk_image_set_pixel_size(GTK_IMAGE(img), 40);
+	return img;
+}
+
 static GtkWidget *build_nav_rail(struct ms_app_state *st)
 {
 	GtkWidget *rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 	GtkWidget *brand = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
 	GtkWidget *bico_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-	GtkWidget *bico = make_micon("palette", 16);
+	GtkWidget *bico = make_brand_logo_widget();
 	GtkWidget *btxt = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
 	GtkWidget *bt = gtk_label_new("Material Shell");
 	GtkWidget *bs = gtk_label_new("Android 17 / Waybar");
@@ -1983,6 +2011,19 @@ static void on_activate(GtkApplication *app, gpointer data)
 	}
 
 	ms_i18n_set_lang(st->cfg.ui_lang);
+	ms_render_ensure_self_icon();
+	{
+		GtkIconTheme *theme =
+			gtk_icon_theme_get_for_display(
+				gdk_display_get_default());
+		char *uicons = g_build_filename(g_get_user_data_dir(),
+						"icons", NULL);
+
+		gtk_icon_theme_add_search_path(theme, uicons);
+		g_free(uicons);
+	}
+	gtk_window_set_default_icon_name(MS_APP_ID);
+
 	st->css = gtk_css_provider_new();
 	gtk_style_context_add_provider_for_display(
 		gdk_display_get_default(), GTK_STYLE_PROVIDER(st->css),
@@ -1990,6 +2031,7 @@ static void on_activate(GtkApplication *app, gpointer data)
 
 	st->win = gtk_application_window_new(app);
 	gtk_window_set_title(GTK_WINDOW(st->win), "Material Shell");
+	gtk_window_set_icon_name(GTK_WINDOW(st->win), MS_APP_ID);
 	gtk_window_set_titlebar(GTK_WINDOW(st->win), build_headerbar(st));
 	gtk_window_set_default_size(GTK_WINDOW(st->win), 1060, 780);
 	gtk_widget_set_size_request(st->win, 860, 620);

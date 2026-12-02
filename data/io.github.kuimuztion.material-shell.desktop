@@ -9,3 +9,4 @@ Type=Application
 Categories=Settings;DesktopSettings;GTK;
 Keywords=waybar;niri;material;android;theme;wallpaper;
 StartupNotify=true
+StartupWMClass=io.github.kuimuztion.material-shell

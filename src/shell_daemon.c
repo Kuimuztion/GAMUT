@@ -16,6 +16,7 @@
 #include "icon_watch.h"
 #include "launcher.h"
 #include "niri_ws.h"
+#include "render.h"
 #include "shell_daemon.h"
 #include "shell_ipc.h"
 #include "sys_ctrl.h"
@@ -327,6 +328,7 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 
 	st->app = app;
 	g_application_hold(G_APPLICATION(app));
+	ms_render_ensure_self_icon();
 
 	/* 统一守护内仅注册一份全局 CSS Provider 与一份配置监听 */
 	st->css = gtk_css_provider_new();

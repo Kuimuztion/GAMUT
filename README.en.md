@@ -120,8 +120,8 @@ sudo make uninstall
 ## Quick Start
 
 ```bash
-# 1. First-time deploy: generates ~/.config/waybar, ~/.config/niri & ~/.config/mako
-#    (Creates a complete starter ~/.config/niri/config.kdl with --shell-daemon & default binds if absent)
+# 1. First-time deploy: generates ~/.config/waybar, ~/.config/niri/material-shell.kdl & ~/.config/mako/config
+#    (Only creates ~/.config/niri/config.kdl if it does not already exist)
 material-shell --deploy
 
 # 2. Open the Material Shell Settings UI
@@ -130,6 +130,40 @@ material-shell
 # 3. Start the unified single-process shell daemon (Dock, Calendar, Launcher, Workspaces, Night Light, Icon Watch)
 material-shell --shell-daemon
 ```
+
+## Important Notes (For Users with Existing Configs)
+
+1. **Non-Destructive Niri Config Split (`config.kdl` is never overwritten)**:
+   - Material Shell writes all dynamic colors, layer blur rules, window radius/gaps, and input/display overrides to a dedicated `~/.config/niri/material-shell.kdl` file.
+   - `~/.config/niri/config.kdl` is **only generated when missing**. If you already have your own `config.kdl`, `--deploy` will **leave it untouched**. To integrate Material Shell, append the following lines near the **end** of your `~/.config/niri/config.kdl` (after your default `input`/`layout`/`window-rule` blocks so overrides take effect):
+     ```kdl
+     // Base named workspaces (for recursive workspace management)
+     workspace "1"
+     workspace "2"
+     workspace "3"
+
+     // Autostart Waybar and the unified Material Shell daemon
+     spawn-at-startup "waybar"
+     spawn-at-startup "material-shell" "--shell-daemon"
+
+     // Include Material Shell's generated theme & system settings
+     include "material-shell.kdl"
+     ```
+   - If you prefer to start fresh with Material Shell's full starter `config.kdl`, back up yours first and re-run `--deploy`:
+     ```bash
+     mv ~/.config/niri/config.kdl ~/.config/niri/config.kdl.bak
+     material-shell --deploy
+     ```
+2. **Waybar & Mako Config Overwrite Warning**:
+   - Running `material-shell --deploy` (or clicking Deploy in Developer Options) **overwrites** `~/.config/waybar/{config.jsonc,style.css,colors.css,google-logo.svg}` and `~/.config/mako/config`. Back up your existing configs beforehand if you want to keep them:
+     ```bash
+     cp -a ~/.config/waybar ~/.config/waybar.bak 2>/dev/null || true
+     cp -a ~/.config/mako ~/.config/mako.bak 2>/dev/null || true
+     ```
+3. **Keybindings Page Scope**:
+   - The Keybindings page only updates the `binds { ... }` block inside `~/.config/niri/config.kdl` and validates syntax via `niri validate` before atomically saving—all other sections of your `config.kdl` remain untouched. Using *Restore Defaults* resets the `binds` block.
+4. **App Icon Overrides & Restore**:
+   - Before modifying any `.desktop` entry in `~/.local/share/applications/`, the original `Icon=` value is backed up to `~/.config/material-shell/icon-backups.ini`, allowing one-click full restoration from Settings at any time.
 
 Useful CLI flags:
 

@@ -120,8 +120,8 @@ sudo make uninstall
 ## 快速上手
 
 ```bash
-# 1. 首次部署：自动生成并写入 ~/.config/waybar、~/.config/niri 与 ~/.config/mako
-#    （若 ~/.config/niri/config.kdl 尚不存在，会自动生成带 --shell-daemon 与默认快捷键的开箱配置）
+# 1. 首次部署：自动生成并写入 ~/.config/waybar、~/.config/niri/material-shell.kdl 与 ~/.config/mako/config
+#    （仅当 ~/.config/niri/config.kdl 尚不存在时，才会自动生成完整开箱 config.kdl）
 material-shell --deploy
 
 # 2. 打开 Material Shell 设置中心
@@ -130,6 +130,40 @@ material-shell
 # 3. 启动统一单进程壳层守护（含 Dock / 日历 / 启动器 / 工作区 / 护眼 / 图标巡检）
 material-shell --shell-daemon
 ```
+
+## 注意事项（已有配置用户必读）
+
+1. **Niri 配置文件分离策略（不会覆盖已有 `config.kdl`）**：
+   - Material Shell 将动态配色、毛玻璃模糊、圆角、间距及输入/显示覆盖全部独立写入 `~/.config/niri/material-shell.kdl`，由程序全权管理。
+   - 用户的 `~/.config/niri/config.kdl` **仅在文件不存在时**由 `material-shell --deploy` 自动生成；若你**已有**自己的 `config.kdl`，`--deploy` **不会覆盖它**，请手动在你的 `config.kdl` **末尾**（默认 `input`/`layout`/`window-rule` 之后）追加以下 4 行以启用联动：
+     ```kdl
+     // 固定基础工作区（配合递归工作区守护使用）
+     workspace "1"
+     workspace "2"
+     workspace "3"
+
+     // 随 Niri 自启顶栏与统一壳层守护
+     spawn-at-startup "waybar"
+     spawn-at-startup "material-shell" "--shell-daemon"
+
+     // 引入 Material Shell 动态生成的视觉与系统配置（放在末尾以确保覆盖默认规则）
+     include "material-shell.kdl"
+     ```
+   - 如果你希望直接采用 Material Shell 提供的完整开箱 `config.kdl`，可先备份再重新部署：
+     ```bash
+     mv ~/.config/niri/config.kdl ~/.config/niri/config.kdl.bak
+     material-shell --deploy
+     ```
+2. **Waybar 与 Mako 配置覆盖提醒**：
+   - 执行 `material-shell --deploy`（或在「开发者选项」点击部署）会**覆盖写入** `~/.config/waybar/{config.jsonc,style.css,colors.css,google-logo.svg}` 与 `~/.config/mako/config`。如果你之前已有自定义的 Waybar / Mako 配置，请务必提前备份：
+     ```bash
+     cp -a ~/.config/waybar ~/.config/waybar.bak 2>/dev/null || true
+     cp -a ~/.config/mako ~/.config/mako.bak 2>/dev/null || true
+     ```
+3. **快捷键页面修改范围**：
+   - 设置中心「快捷键」页仅就地更新 `~/.config/niri/config.kdl` 中的 `binds { ... }` 块，并在写入前先调用 `niri validate` 做语法校验，不会改动 `config.kdl` 中的其他段落；点击「恢复默认快捷键」会重置 `binds` 块，请注意确认。
+4. **应用图标覆写与无损还原**：
+   - 启用「应用图标风格」写入菜单前，程序会自动把原 `.desktop` 的 `Icon=` 字段备份到 `~/.config/material-shell/icon-backups.ini`，随时可在设置页一键全部还原。
 
 常用命令行参数：
 
