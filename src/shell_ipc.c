@@ -1,10 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * shell_ipc.c - 统一壳层守护 Unix 套接字客户端与 glibc 堆内存调优工具
+ *
+ * 架构职责：
+ *   - 定位 $XDG_RUNTIME_DIR/material-shell-daemon.sock（缺失时回退 /tmp）。
+ *   - 提供带 200ms 读写超时的单行文本请求/应答原语，防止僵尸套接字卡死快捷键。
+ *   - 统一封装 glibc mallopt() 启动调优与 malloc_trim(0) 主动归还空闲堆页。
+ */
 #include <errno.h>
 #include <glib.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -57,6 +66,7 @@ int ms_shell_pid_path(char *buf, size_t cap)
 	return 0;
 }
 
+/* 循环写满指定字节，屏蔽 SIGPIPE 并在被信号中断 (EINTR) 时自动续传 */
 static bool write_all_fd(int fd, const char *buf, size_t len)
 {
 	size_t off = 0;
@@ -97,6 +107,7 @@ bool ms_shell_ipc_send_to(const char *sock_path, const char *cmd,
 	if (fd < 0)
 		return false;
 
+	/* 显式设置收发超时，确保守护进程假死或僵死时客户端 200ms 内快速返回 */
 	tv.tv_sec = 0;
 	tv.tv_usec = SHELL_IPC_TIMEOUT_MS * 1000;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -151,9 +162,93 @@ bool ms_shell_daemon_is_running(void)
 	       strcmp(resp, "ok") == 0;
 }
 
+void ms_tune_allocator(void)
+{
+#ifdef __GLIBC__
+	/*
+	 * 遏制 glibc 每线程 64 MiB Arena 分裂并禁止 MMAP_THRESHOLD 动态抬升至
+	 * 32 MiB，使所有 >=128 KiB 的临时纹理/视频帧缓冲在 free 时即刻 munmap。
+	 */
+	(void)mallopt(M_ARENA_MAX, 2);
+	(void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+	(void)mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
+}
+
 void ms_trim_heap(void)
 {
 #ifdef __GLIBC__
 	(void)malloc_trim(0);
 #endif
+}
+
+const char *ms_ascii_fmt_double(char *buf, size_t cap,
+				const char *fmt, double val)
+{
+	if (!buf || cap == 0)
+		return "";
+	if (!fmt || !isfinite(val)) {
+		g_strlcpy(buf, "0", cap);
+		return buf;
+	}
+	g_ascii_formatd(buf, (gint)cap, fmt, val);
+	return buf;
+}
+
+int ms_parse_ascii_floats(const char *s, float *out, int max_n)
+{
+	const char *p = s;
+	int cnt = 0;
+
+	if (!s || !out || max_n <= 0)
+		return 0;
+	while (*p && cnt < max_n) {
+		char *end = NULL;
+		double v;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			++p;
+		if (*p == '\0')
+			break;
+		v = g_ascii_strtod(p, &end);
+		if (end == p)
+			break;
+		out[cnt++] = (float)v;
+		p = end;
+	}
+	return cnt;
+}
+
+void ms_fit_fbo_size(int want_w, int want_h, int max_dim,
+		     int64_t max_pixels, int *out_w, int *out_h)
+{
+	double scale = 1.0;
+	int w = want_w < 16 ? 16 : want_w;
+	int h = want_h < 16 ? 16 : want_h;
+	int64_t pixels = (int64_t)w * (int64_t)h;
+
+	if (max_dim > 16) {
+		int big = w > h ? w : h;
+
+		if (big > max_dim)
+			scale = (double)max_dim / (double)big;
+	}
+	if (max_pixels > 0 && pixels > max_pixels) {
+		double s_area = sqrt((double)max_pixels / (double)pixels);
+
+		if (s_area < scale)
+			scale = s_area;
+	}
+	if (scale < 1.0) {
+		w = (int)floor((double)w * scale + 0.5);
+		h = (int)floor((double)h * scale + 0.5);
+		if (w < 16)
+			w = 16;
+		if (h < 16)
+			h = 16;
+	}
+	if (out_w)
+		*out_w = w;
+	if (out_h)
+		*out_h = h;
 }

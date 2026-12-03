@@ -1,5 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * icons.c - 桌面应用图标形态智能诊断与 4x SSAA 圆形化合成引擎
+ *
+ * 核心三分支算法：
+ *   1. 形态诊断 (ms_icon_analyze)：归一化至 128x128，沿 72 条径向射线 (每 5°)
+ *      探测轮廓圆度与四角覆盖率，自动判别“已是圆形 / 方形可直切圆 / 方形需提取
+ *      Logo / 裸 Logo 无底盘”四类形态并给出推荐处理模式。
+ *   2. 图形合成 (ms_icon_process)：纯 C 像素级实现 4x SSAA 正圆蒙版、方形
+ *      外板洪泛分割 Logo 提取、镂空填充及智能黑白/Material 底盘合成，成品内嵌
+ *      PNG 文本指纹 (ms3) 支撑二次核验秒跳。
+ *   3. 桌面应用全量索引：动态解析当前图标主题继承链与全部 .desktop，支持用户级
+ *      覆盖应用与无损还原。
+ */
 #include <errno.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
@@ -744,6 +757,16 @@ out_free:
 	return res;
 }
 
+/*
+ * ms_icon_analyze - 分析任意源图标几何轮廓并推荐无损圆形化策略
+ *
+ * 决策漏斗（均基于 128x128 归一化不透明外接框）：
+ *   1. 最大内切圆符合圆盘判据 -> SHAPE_CIRCLE（仅缩放，不二次裁切）。
+ *   2. 方形实心底板（内圆/环带覆盖率高且四角不透明）-> 洪泛测内部 Logo 半径：
+ *      底色均匀且 Logo 越出安全圆（> 0.80）时推荐 EXTRACT_PLATE 剥离重建；
+ *      否则推荐 CROP_CIRCLE 直接圆形裁切。
+ *   3. 其余异形/透明裸标 -> SHAPE_BARE_LOGO，套用圆形底盘居中承载。
+ */
 int ms_icon_analyze(const char *path, struct ms_icon_analysis *out)
 {
 	GdkPixbuf *pb;
@@ -1059,6 +1082,13 @@ out_close:
 	return found;
 }
 
+/*
+ * icon_process_stamped - 以 4x SSAA 超采样渲染圆图标并原子落盘写入指纹
+ *
+ * 先在 target_size * 4 画布上按 444.84/480 直径比绘制矢量圆或遮罩，再以
+ * Mitchell 滤波器降采样至目标尺寸，消除普通 1x 裁切的边缘锯齿。产物先写
+ * 进程+线程专属临时文件并嵌入 PNG tEXt 指纹，成功后用 g_rename() 原子替换。
+ */
 static int icon_process_stamped(const char *src_path, const char *dst_path,
 				enum ms_icon_mode mode, struct ms_rgb plate_rgb,
 				int target_size, const char *stamp)
@@ -1991,6 +2021,13 @@ int ms_icon_scan_apps(struct ms_app_icon_list *list)
 	return ms_icon_scan_apps_ex(list, NULL);
 }
 
+/*
+ * ms_icon_apply_desktop - 在用户目录覆写 .desktop 的 Icon 键并备份原始值
+ *
+ * 严格遵循 XDG 优先级：只写 ~/.local/share/applications/<id>，绝不触碰
+ * /usr/share/applications；首次覆写前在 backups.ini 记录原始 Icon 键，
+ * 以便 ms_icon_restore_desktop() 无损还原。
+ */
 int ms_icon_apply_desktop(struct ms_app_icon_entry *entry)
 {
 	char bpath[MS_PATH_MAX];
@@ -2153,6 +2190,15 @@ static void mirror_compliant_file(const char *src, const char *dst)
 	}
 }
 
+/*
+ * ms_icon_auto_process_entry - 按三段合规流水线自动跳过、复用或重绘单应用图标
+ *
+ * 避免后台守护重复空转与死循环的关键设计：
+ *   - 源图标本身已是目标尺寸标准圆时直接镜像放行；
+ *   - 输出 PNG 的 tEXt 强指纹（路径+mtime+尺寸+模式+底盘色）精确匹配即复用；
+ *   - 若初次转换结果未通过圆形合规终检，自动降级至 PLATE_LOGO 重绘并保留原
+ *     指纹，防止下轮定时扫描再次误判触发无限重绘。
+ */
 int ms_icon_auto_process_entry(struct ms_app_icon_entry *entry,
 			       const struct ms_config *cfg,
 			       const struct ms_palette *pal,

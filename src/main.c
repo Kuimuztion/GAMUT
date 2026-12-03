@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * main.c - Material Shell 统一可执行文件入口与 CLI/守护/GUI 路由分发器
+ *
+ * 执行分层与启动优化：
+ *   1. 首行即调用 ms_tune_allocator() 限制 glibc 多线程 Arena 膨胀。
+ *   2. 快捷键高频触发的浮层切换（--launcher/--calendar/--notifications 等）
+ *      在加载 GTK 与配置文件前先走 Unix 套接字快速路径，实现 <5ms 瞬时响应。
+ *   3. 除动态壁纸守护需要 GPU OpenGL 渲染器外，其余常驻/设置界面默认指定轻量化
+ *      Cairo GSK 后端，避免纯 UI 进程白白占用数十 MiB GPU 驱动上下文。
+ */
 #include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,8 +29,12 @@
 #include "render.h"
 #include "screenshot.h"
 #include "shell_daemon.h"
+#include "shell_ipc.h"
 #include "sys_ctrl.h"
+#include "wall_daemon.h"
+#include "wall_lib.h"
 
+/* 命令行开关解析快照：cli_only=true 表示执行完动作后退出而不打开设置窗口 */
 struct cli_opts {
 	bool		cli_only;
 	bool		show_help;
@@ -45,6 +59,8 @@ struct cli_opts {
 	bool		do_icon_daemon;
 	bool		do_niri_ws;
 	bool		do_gamma_daemon;
+	bool		do_wallpaper_daemon;
+	bool		do_rotate_wall;
 	bool		do_shot_screen;
 	bool		do_shot_region;
 	bool		shot_cursor;
@@ -53,6 +69,7 @@ struct cli_opts {
 	bool		print_palette;
 	bool		layout_changed;
 	const char	*wallpaper;
+	const char	*live_wallpaper;
 	const char	*mode;
 	const char	*style;
 	const char	*page;
@@ -77,6 +94,9 @@ static void print_usage(void)
 	       "  --clipboard               切换弹出左上角剪贴板历史面板\n"
 	       "  --devices                 切换弹出左上角设备与分区面板\n"
 	       "  --wallpaper <路径>        从壁纸采样 Material 3 配色\n"
+	       "  --live-wallpaper <目录>   切换 Wallpaper Engine 动态壁纸\n"
+	       "  --wallpaper-daemon        运行自研 Wayland 动态壁纸渲染守护\n"
+	       "  --rotate-wallpaper        立即按当前模式随机轮换一张壁纸\n"
 	       "  --apply-wallpaper         同步将当前壁纸设为桌面壁纸\n"
 	       "  --sync-plasma             同步当前 Plasma 壁纸并配色\n"
 	       "  --mode <dark|light|auto>  设置深色 / 浅色 / 自动明暗\n"
@@ -157,6 +177,15 @@ static int parse_args(int argc, char **argv, struct cli_opts *o)
 		} else if (strcmp(a, "--gamma-daemon") == 0) {
 			o->do_gamma_daemon = true;
 			o->cli_only = true;
+		} else if (strcmp(a, "--wallpaper-daemon") == 0) {
+			o->do_wallpaper_daemon = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--rotate-wallpaper") == 0) {
+			o->do_rotate_wall = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--live-wallpaper") == 0 &&
+			   i + 1 < argc) {
+			o->live_wallpaper = argv[++i];
 		} else if (strcmp(a, "--screenshot-screen") == 0) {
 			o->do_shot_screen = true;
 			o->cli_only = true;
@@ -275,6 +304,11 @@ static int run_process_icon(const struct cli_opts *o,
 	return 0;
 }
 
+/*
+ * apply_cli_mutations - 将命令行临时参数叠加到已加载配置并执行范围钳位
+ *
+ * 注意：仅在内存态修改 @cfg；是否落盘由 --apply / --launch / --deploy 决定。
+ */
 static int apply_cli_mutations(const struct cli_opts *o, struct ms_config *cfg)
 {
 	char detected[MS_PATH_MAX];
@@ -295,9 +329,31 @@ static int apply_cli_mutations(const struct cli_opts *o, struct ms_config *cfg)
 				wp);
 			return 1;
 		}
+		cfg->wall_kind = MS_WALL_STATIC;
 		snprintf(cfg->wallpaper, sizeof(cfg->wallpaper), "%s", wp);
 		memcpy(cfg->seeds, seeds, sizeof(seeds));
 		cfg->wall_luma = luma;
+	}
+
+	if (o->live_wallpaper) {
+		struct ms_live_wall_item item;
+		struct ms_rgb seeds[MS_SEED_COUNT];
+		double luma = cfg->wall_luma;
+
+		if (ms_wall_load_live_item(o->live_wallpaper, &item) != 0) {
+			fprintf(stderr, "material-shell: 动态壁纸无效: %s\n",
+				o->live_wallpaper);
+			return 1;
+		}
+		cfg->wall_kind = MS_WALL_LIVE;
+		snprintf(cfg->live_wallpaper, sizeof(cfg->live_wallpaper),
+			 "%s", item.dir);
+		snprintf(cfg->live_preview, sizeof(cfg->live_preview),
+			 "%s", item.preview);
+		if (ms_wall_sample_live_palette(&item, seeds, &luma) == 0) {
+			memcpy(cfg->seeds, seeds, sizeof(seeds));
+			cfg->wall_luma = luma;
+		}
 	}
 
 	if (o->mode) {
@@ -407,6 +463,13 @@ static int run_auto_icons(bool apply_desktop, const struct ms_config *cfg,
 	return 0;
 }
 
+/*
+ * run_cli_actions - 分发单二进制多模式守护进程与非交互式 CLI 命令
+ *
+ * 守护类入口（shell/launcher/dock/wallpaper/icon/niri-ws/gamma）各自接管事件
+ * 循环直至收到退出信号；配置变更类入口按「保存 INI -> 渲染模板 -> 部署用户
+ * 目录 -> 更新壁纸 -> 重载或拉起顶栏」顺序串行执行，避免竞态读写旧配置。
+ */
 static int run_cli_actions(const struct cli_opts *o,
 			   const struct ms_config *cfg,
 			   const struct ms_palette *pal)
@@ -435,6 +498,14 @@ static int run_cli_actions(const struct cli_opts *o,
 		return ms_niri_ws_daemon_run();
 	if (o->do_gamma_daemon)
 		return ms_sys_gamma_daemon_run();
+	if (o->do_wallpaper_daemon)
+		return ms_wall_daemon_run(cfg);
+	if (o->do_rotate_wall) {
+		struct ms_config tmp = *cfg;
+		struct ms_palette npal = *pal;
+
+		return ms_wall_rotate_once(&tmp, &npal, true) == 0 ? 0 : 1;
+	}
 	if (o->do_auto_icons)
 		return run_auto_icons(o->do_apply_icons, cfg, pal);
 	if (o->icon_src)
@@ -462,8 +533,15 @@ static int run_cli_actions(const struct cli_opts *o,
 		}
 	}
 
-	if (o->do_desktop_wall && cfg->wallpaper[0] != '\0') {
-		ret = ms_wallpaper_apply_desktop(cfg->wallpaper);
+	if (o->do_desktop_wall) {
+		if (cfg->wall_kind == MS_WALL_LIVE &&
+		    cfg->live_wallpaper[0] != '\0') {
+			ret = ms_wall_daemon_apply_live(cfg);
+		} else if (cfg->wallpaper[0] != '\0') {
+			ret = ms_wallpaper_apply_desktop(cfg->wallpaper);
+		} else {
+			ret = 0;
+		}
 		if (ret != 0)
 			fprintf(stderr, "material-shell: 设置桌面壁纸失败"
 				" (%d)\n", ret);
@@ -485,6 +563,18 @@ static int run_cli_actions(const struct cli_opts *o,
 	return 0;
 }
 
+/*
+ * main - Material Shell 统一进程入口与极速 IPC 热切换短路通道
+ *
+ * 启动顺序关键约束：
+ *   1. 首行调用 ms_tune_allocator() 收紧 glibc arena 与 mmap 阈值，必须在任意
+ *      线程或 GLib/GTK 分配发生前生效。
+ *   2. 面板/启动器/日历/Dock 的切换命令先尝试经 Unix Socket 唤醒常驻守护，
+ *      命中即在未初始化 GTK 前毫秒级退出。
+ *   3. 仅动态壁纸守护强制 GSK_RENDERER=gl，其余常驻/设置界面采用轻量 cairo
+ *      后端节省显存与 RSS。
+ *   4. 截屏入口早于配置加载与 GTK 启动执行，避免窗口焦点切换破坏待截画面。
+ */
 int main(int argc, char **argv)
 {
 	struct cli_opts opts;
@@ -493,6 +583,7 @@ int main(int argc, char **argv)
 	char *gui_argv[2];
 	int ret;
 
+	ms_tune_allocator();
 	ret = parse_args(argc, argv, &opts);
 	if (ret != 0)
 		return ret;
@@ -514,11 +605,13 @@ int main(int argc, char **argv)
 		return ms_dock_try_toggle_daemon() ? 0 : 1;
 
 	/*
-	 * 默认选用轻量化 Cairo GSK 渲染器：避免每个 GTK4 进程拉起数十 MB
-	 * Vulkan/LLVM/Gallium 管线与额外冷启耗时；用户显式指定 GSK_RENDERER
-	 * 时保留其设置，毛玻璃与窗口圆角阴影仍由 Niri 合成器硬件加速。
+	 * 动态壁纸守护进程强制使用 GPU GL 渲染器以支持零拷贝 GtkGLArea；
+	 * 其余常规窗口默认选用轻量化 Cairo GSK 渲染器以压缩常驻内存。
 	 */
-	g_setenv("GSK_RENDERER", "cairo", FALSE);
+	if (opts.do_wallpaper_daemon)
+		g_setenv("GSK_RENDERER", "gl", TRUE);
+	else
+		g_setenv("GSK_RENDERER", "cairo", FALSE);
 
 	if (opts.do_shot_screen || opts.do_shot_region) {
 		struct ms_screenshot_opts sopts;

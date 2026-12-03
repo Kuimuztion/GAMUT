@@ -95,6 +95,28 @@ enum ms_ui_lang {
 	MS_LANG_EN	= 1,
 };
 
+/*
+ * enum ms_wall_kind - 当前生效的壁纸类型
+ * @MS_WALL_STATIC: 静态图片壁纸（~/Pictures/Wallpapers）
+ * @MS_WALL_LIVE:   Steam Wallpaper Engine 动态壁纸（自研渲染器）
+ */
+enum ms_wall_kind {
+	MS_WALL_STATIC	= 0,
+	MS_WALL_LIVE	= 1,
+};
+
+/*
+ * enum ms_center_col - Niri 聚焦列自动居中策略（center-focused-column）
+ * @MS_CENTER_NEVER:    不自动居中（默认，保持当前滚动位置）
+ * @MS_CENTER_OVERFLOW: 仅当目标列超出屏幕视口时自动居中
+ * @MS_CENTER_ALWAYS:   切换窗口聚焦时始终将该列居中显示
+ */
+enum ms_center_col {
+	MS_CENTER_NEVER		= 0,
+	MS_CENTER_OVERFLOW	= 1,
+	MS_CENTER_ALWAYS	= 2,
+};
+
 /* 顶栏功能模块与渲染特效位掩码 */
 #define MS_MOD_WINDOW		(1U << 0)	/* 显示当前活动窗口标题 */
 #define MS_MOD_MEDIA		(1U << 1)	/* 显示 MPRIS 媒体胶囊 */
@@ -113,6 +135,8 @@ enum ms_ui_lang {
 #define MS_MOD_NOTIF		(1U << 14)	/* 左上角通知中心入口按钮 */
 #define MS_MOD_CLIPBOARD	(1U << 15)	/* 左上角剪贴板历史入口按钮 */
 #define MS_MOD_DEVICES		(1U << 16)	/* 左上角设备与分区入口按钮 */
+#define MS_MOD_FOCUS_MOUSE	(1U << 17)	/* 鼠标悬停自动聚焦窗口 */
+#define MS_MOD_WARP_MOUSE	(1U << 18)	/* 切换窗口时指针自动跟随 */
 
 #define MS_MOD_DEFAULT		(MS_MOD_MEDIA | \
 				 MS_MOD_METRICS | MS_MOD_NETWORK | \
@@ -183,7 +207,15 @@ struct ms_rgb {
  * @win_radius:       全局 Niri 应用窗口圆角（范围 0..28 px，默认 16）
  * @win_gaps:         Niri 窗口平铺间距（范围 0..32 px，默认 16）
  * @win_col_width:    Niri 默认新窗口列宽占比（范围 0.33..1.00，默认 0.50）
+ * @win_center_col:   Niri 聚焦列自动居中策略（默认 MS_CENTER_NEVER）
  * @notify_timeout_sec: 通知显示时长秒数（0=不通知，3/5/8 秒，默认 3）
+ * @wall_kind:          当前壁纸类型（MS_WALL_STATIC 或 MS_WALL_LIVE）
+ * @live_wallpaper:     当前选中的动态壁纸项目目录（空串表示未选择）
+ * @live_preview:       当前动态壁纸的静态封面路径（供预览与单次静态取色）
+ * @steam_we_dir:       已缓存的 Steam Wallpaper Engine 创意工坊 431960 路径
+ * @steam_we_assets:    已缓存的 Wallpaper Engine 内置 assets 目录路径
+ * @wall_auto_rotate:   是否开启定时随机自动更换壁纸
+ * @wall_rotate_min:    定时随机更换壁纸间隔分钟数（2/6/10/20/30，默认 10）
  */
 struct ms_config {
 	enum ms_theme_mode	theme_mode;
@@ -233,7 +265,15 @@ struct ms_config {
 	int			win_radius;
 	int			win_gaps;
 	double			win_col_width;
+	enum ms_center_col	win_center_col;
 	int			notify_timeout_sec;
+	enum ms_wall_kind	wall_kind;
+	char			live_wallpaper[MS_PATH_MAX];
+	char			live_preview[MS_PATH_MAX];
+	char			steam_we_dir[MS_PATH_MAX];
+	char			steam_we_assets[MS_PATH_MAX];
+	bool			wall_auto_rotate;
+	int			wall_rotate_min;
 };
 
 /*
@@ -326,6 +366,17 @@ int ms_detect_plasma_wallpaper(char *buf, size_t cap);
  * 线程安全: 是。
  */
 bool ms_config_effective_dark(const struct ms_config *cfg);
+
+/*
+ * ms_config_active_preview - 获取当前壁纸对应的静态预览图路径
+ * @cfg: 当前配置，非 NULL
+ *
+ * 动态壁纸模式下优先返回 live_preview，静态模式或缺失时回退 wallpaper。
+ *
+ * 返回值: 指向 @cfg 内路径缓冲区的只读指针（可能为空串），NULL 返回 ""。
+ * 线程安全: 是。
+ */
+const char *ms_config_active_preview(const struct ms_config *cfg);
 
 /*
  * ms_strip_deleted_suffix - 剥离 Linux /proc/self/exe 末尾的 " (deleted)"

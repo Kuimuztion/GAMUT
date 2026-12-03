@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * win_key.c - 基于 Linux evdev 的全局单按 Win (Super/Meta) 键识别状态机
+ *
+ * 存在意义：Wayland 合成器不会向未聚焦的 Layer-Shell 客户端广播单按修饰键，
+ * 当底部任务栏设为“永远隐藏”模式时，通过只读监听 /dev/input/event* 的 Meta
+ * 按下/抬起时序精准区分“单按 Win”与“Win+任意键/Win+滚轮组合快捷键”。
+ * 隐私边界：仅检查 KEY_LEFTMETA / KEY_RIGHTMETA 与通用按键计数，绝不记录或
+ * 打印任何键码内容；支持 USB 键鼠热插拔防抖自动重扫。
+ */
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
@@ -16,21 +25,23 @@
 #define RESCAN_DEBOUNCE_MS	500U
 #define EV_BITS_BYTES(max_bit)	(((max_bit) / 8U) + 1U)
 
+/* 单个已打开的 /dev/input/event* 只读监听槽位（归 mon->slots 独占管理） */
 struct evdev_slot {
 	struct ms_winkey_mon	*mon;
-	char			path[64];
-	int			fd;
-	guint			src_id;
+	char			path[64];	/* 设备节点路径，用于重扫去重 */
+	int			fd;		/* 非阻塞只读 evdev 描述符 */
+	guint			src_id;		/* GLib GSource 监听源 ID */
 };
 
+/* 全局 Win 键监视器上下文，统一汇总所有键鼠输入事件喂给单一状态机 */
 struct ms_winkey_mon {
-	struct ms_winkey_fsm	fsm;
-	GPtrArray		*slots;
-	GFileMonitor		*dir_mon;
-	guint			rescan_id;
-	void			(*cb)(void *);
+	struct ms_winkey_fsm	fsm;		/* 单按识别有限状态机 */
+	GPtrArray		*slots;		/* struct evdev_slot * 数组 */
+	GFileMonitor		*dir_mon;	/* /dev/input 热插拔监视器 */
+	guint			rescan_id;	/* 热插拔防抖重扫定时器 ID */
+	void			(*cb)(void *);	/* 识别到单按后的主线程回调 */
 	void			*user_data;
-	bool			stopping;
+	bool			stopping;	/* 停机保护标志，阻止重入回调 */
 };
 
 void ms_winkey_fsm_init(struct ms_winkey_fsm *fsm)
@@ -64,10 +75,20 @@ static bool is_wheel_rel_code(uint16_t code)
 	return false;
 }
 
+/*
+ * handle_meta_key - 处理左右 Meta 键的按下(1)/连发(2)/松开(0) 状态转移
+ *
+ * 不变量：仅当全部 Meta 键均抬起、期间无其他键或滚轮触发 (!dirty)、按住时长
+ * 不超过 MS_WINKEY_TAP_MAX_US 且满足防抖冷却时间时，才返回 true 触发回调。
+ */
 static bool handle_meta_key(struct ms_winkey_fsm *fsm, uint8_t bit,
 			    int32_t value, int64_t now_us)
 {
 	if (value == 1) {
+		/*
+		 * 若此前其他设备拔出导致 other_keys_down 残留计数超过老化阈值，
+		 * 在新一轮按下时自动归零，防止单按 Win 永久失效。
+		 */
 		if (fsm->other_keys_down > 0 && fsm->last_other_us > 0 &&
 		    now_us - fsm->last_other_us > MS_WINKEY_STALE_OTHER_US)
 			fsm->other_keys_down = 0;
@@ -148,6 +169,12 @@ static bool test_ev_bit(const unsigned char *bits, size_t len, unsigned int bit)
 	return (bits[idx] & (1U << (bit % 8U))) != 0;
 }
 
+/*
+ * fd_is_relevant_input - 依据内核能力位图筛选值得监听的键鼠节点
+ *
+ * 除具备 Meta 键的键盘外，也纳入普通键盘与带左键/滚轮的鼠标，确保跨设备
+ * 组合操作（如左键盘按 Win + 右手滚轮切换工作区）同样正确标脏取消单按。
+ */
 static bool fd_is_relevant_input(int fd)
 {
 	unsigned char ev_bits[EV_BITS_BYTES(EV_MAX)];

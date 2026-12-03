@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * quick_panel.c - 左上角三合一快捷中心浮层（通知 / 剪贴板 / 设备与分区）
+ *
+ * 核心实现要点：
+ *   - 通知标签页：经 D-Bus 监听 org.freedesktop.Notifications 截获桌面通知，
+ *     同时联动 makoctl 勿扰模式开关与延迟 450ms 批量落盘。
+ *   - 剪贴板标签页：常驻托管 wl-paste --watch 子进程实时捕获文本与图片剪贴板，
+ *     以 self_copy_hash 防自身回写循环；关闭大图预览即释放原图位图缓存。
+ *   - 设备标签页：仅在面板展开且切入设备页时按 3s 间隔后台异步探测块设备/USB，
+ *     收起后立即停表以保持空闲零唤醒。
+ */
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
@@ -19,29 +30,48 @@
 #include "theme_css.h"
 
 #define PANEL_APP_ID		MS_APP_ID ".panel"
-#define PANEL_WIDTH		440
-#define PANEL_HEIGHT		548
-#define PANEL_CLIP_IMG_MAX_W	272
-#define PANEL_CLIP_IMG_MAX_H	168
-#define PANEL_CLIP_DEC_MAX_W	544
-#define PANEL_CLIP_DEC_MAX_H	336
-#define PANEL_VIEW_IMG_MAX_W	1200
-#define PANEL_VIEW_IMG_MAX_H	740
-#define PANEL_DEV_POLL_SEC	3
-#define PANEL_DEV_MIN_GAP_US	1500000
-#define PANEL_CLIP_DEBOUNCE_MS	65
-#define PANEL_SAVE_DELAY_MS	450
+#define PANEL_WIDTH		440		/* 快捷抽屉固定逻辑宽度（px） */
+#define PANEL_HEIGHT		548		/* 快捷抽屉固定逻辑高度（px） */
+#define PANEL_CLIP_IMG_MAX_W	272		/* 卡片图片缩略最大宽(px) */
+#define PANEL_CLIP_IMG_MAX_H	168		/* 卡片图片缩略最大高(px) */
+#define PANEL_CLIP_DEC_MAX_W	544		/* 2x HiDPI 预缩放解码宽上限 */
+#define PANEL_CLIP_DEC_MAX_H	336		/* 2x HiDPI 预缩放解码高上限 */
+#define PANEL_VIEW_IMG_MAX_W	1200		/* 原图灯箱弹窗最大宽（px） */
+#define PANEL_VIEW_IMG_MAX_H	740		/* 原图灯箱弹窗最大高（px） */
+#define PANEL_DEV_POLL_SEC	3		/* 设备页可见时轮询周期(s) */
+#define PANEL_DEV_MIN_GAP_US	1500000		/* 切入设备页防抖间隔(us) */
+#define PANEL_CLIP_DEBOUNCE_MS	65		/* 合并 wl-paste 变更(ms) */
+#define PANEL_SAVE_DELAY_MS	450		/* 历史记录防抖落盘延迟(ms) */
 
 struct panel_state;
 
+/*
+ * struct panel_guard - 主线程状态与后台异步线程间的原子存活守卫
+ * @refcnt: 原子引用计数，创建为 1，每个未完成任务/过滤器 +1，归零自释
+ * @alive:  1 表示面板仍存活；on_panel_destroy 置 0 后回投回调须丢弃结果
+ * @st:     仅在主线程且 alive == 1 时可解引用，销毁时置 NULL 防 UAF
+ */
 struct panel_guard {
 	gint			refcnt;
 	gint			alive;
 	struct panel_state	*st;
 };
 
+/*
+ * struct panel_state - 三合一快捷中心面板主状态机（仅主线程读写）
+ * @clip_tex_cache:   原图全分辨率缓存（仅大图灯箱使用，关闭即全清防爆内存）
+ * @clip_thumb_cache: 卡片 2x 预缩放缩略图缓存（低内存常驻，删除/清空时刷新）
+ * @self_copy_hash:   面板主动触发 wl-copy 时的内容哈希，用于屏蔽回环捕获
+ * @self_copy_until_us: 自写回环屏蔽窗口截止单调时钟（us，默认 1.2s）
+ * @dev_sig:          最近一次设备快照 FNV-1a 签名，内容不变时跳过 UI 重建
+ * @notif_dirty / @clip_dirty / @dev_dirty:
+ *   面板隐藏或不在该页时延后重建列表，切回可见时按需一次性刷新。
+ * @dev_inflight / @clip_inflight:
+ *   防重入飞行标志，确保同一时刻最多仅有一个同类后台采集线程在跑。
+ */
 struct panel_state {
 	GtkWidget		*win;
+	GtkWidget		*root;
 	GtkWidget		*img_win;
 	GtkWidget		*img_pic;
 	GtkWidget		*img_meta;
@@ -65,6 +95,8 @@ struct panel_state {
 	enum ms_panel_tab	active_tab;
 	GDBusConnection		*dbus_mon;
 	guint			dbus_filter_id;
+	gulong			dbus_closed_id;
+	guint			dbus_retry_id;
 	GPid			clip_watch_pid;
 	int			clip_watch_fd;
 	guint			clip_watch_src;
@@ -80,6 +112,8 @@ struct panel_state {
 	uint64_t		dev_sig;
 	int64_t			dev_last_probe_us;
 	bool			dnd_active;
+	bool			mako_seeded;
+	bool			mako_seed_inflight;
 	bool			notif_dirty;
 	bool			clip_dirty;
 	bool			dev_dirty;
@@ -160,6 +194,12 @@ static void spawn_detached_argv(char **argv)
 		      NULL, NULL, NULL, NULL);
 }
 
+/*
+ * open_uri_or_path - 统一用系统默认方式打开挂载点或 URI
+ *
+ * KDE KIO 风格的 MTP URI（单斜杠 mtp:/...）无法被 gio open 识别，须交由
+ * dolphin 打开；其余本地路径与标准 URI（含 mtp://）统一走 gio open。
+ */
 static void open_uri_or_path(const char *target)
 {
 	char *argv[4];
@@ -285,6 +325,7 @@ static void on_notif_clear_all(GtkButton *btn, gpointer data)
 			 (char *)"-a", NULL };
 
 	(void)btn;
+	st->mako_seeded = true;
 	ms_notif_store_clear(&st->notif);
 	schedule_notif_save(st);
 	spawn_detached_argv(argv);
@@ -424,84 +465,219 @@ static gboolean on_dbus_notif_idle(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+struct dbus_mon_ctx {
+	struct panel_guard	*guard;
+	gint			ready;
+};
+
+static void dbus_mon_ctx_free(gpointer data)
+{
+	struct dbus_mon_ctx *ctx = data;
+
+	if (!ctx)
+		return;
+	guard_unref(ctx->guard);
+	g_free(ctx);
+}
+
+static int parse_notif_urgency(GVariant *hints)
+{
+	GVariant *uv;
+	int urg = 1;
+
+	if (!hints)
+		return urg;
+	uv = g_variant_lookup_value(hints, "urgency", NULL);
+	if (!uv)
+		return urg;
+	if (g_variant_is_of_type(uv, G_VARIANT_TYPE_BYTE))
+		urg = (int)g_variant_get_byte(uv);
+	else if (g_variant_is_of_type(uv, G_VARIANT_TYPE_UINT32))
+		urg = (int)g_variant_get_uint32(uv);
+	else if (g_variant_is_of_type(uv, G_VARIANT_TYPE_INT32))
+		urg = (int)g_variant_get_int32(uv);
+	g_variant_unref(uv);
+	if (urg < 0)
+		urg = 0;
+	if (urg > 2)
+		urg = 2;
+	return urg;
+}
+
+/*
+ * on_dbus_notif_filter - D-Bus 监控线程回调：截获桌面 Notify 并消费入站消息
+ *
+ * 运行线程：GDBus IO 线程（禁止触碰任何 GTK/panel_state 字段）。
+ * 协议关键不变量：
+ *   D-Bus Monitoring 规范严禁监控连接发送任何消息（含 GDBus 自动回发的
+ *   UnknownMethod 错误），否则 dbus-broker 会立即强断连接。因此 BecomeMonitor
+ *   生效后必须对入站/出站消息调用 g_object_unref(msg) 并返回 NULL 彻底消费，
+ *   阻止 GDBus 继续派发；仅在 ready==0 握手阶段放行 BecomeMonitor 自身往返。
+ */
 static GDBusMessage *on_dbus_notif_filter(GDBusConnection *conn,
 					  GDBusMessage *msg,
 					  gboolean incoming,
 					  gpointer data)
 {
-	struct panel_guard *guard = data;
-	GVariant *body;
-	const char *app = NULL;
-	const char *summary = NULL;
-	const char *text = NULL;
-	GVariant *hints = NULL;
-	struct dbus_notif_msg *nm;
-	guchar urg = 1;
+	struct dbus_mon_ctx *ctx = data;
+	GDBusMessageType mtype;
+	bool ready;
 
 	(void)conn;
-	if (!incoming || !msg || !g_atomic_int_get(&guard->alive))
-		return msg;
-	if (g_dbus_message_get_message_type(msg) !=
-	    G_DBUS_MESSAGE_TYPE_METHOD_CALL)
-		return msg;
-	if (g_strcmp0(g_dbus_message_get_member(msg), "Notify") != 0)
-		return msg;
+	if (!msg)
+		return NULL;
+	ready = g_atomic_int_get(&ctx->ready) != 0;
+	mtype = g_dbus_message_get_message_type(msg);
 
-	body = g_dbus_message_get_body(msg);
-	if (!body || !g_variant_is_of_type(body,
-					   G_VARIANT_TYPE("(susssasa{sv}i)")))
-		return msg;
+	if (incoming && mtype == G_DBUS_MESSAGE_TYPE_METHOD_CALL) {
+		if (g_atomic_int_get(&ctx->guard->alive) &&
+		    g_strcmp0(g_dbus_message_get_member(msg), "Notify") == 0) {
+			GVariant *body = g_dbus_message_get_body(msg);
 
-	g_variant_get(body, "(&su&s&s&s@as@a{sv}i)",
-		      &app, NULL, NULL, &summary, &text, NULL, &hints, NULL);
-	if (hints) {
-		GVariant *uv = g_variant_lookup_value(
-			hints, "urgency", G_VARIANT_TYPE_BYTE);
+			if (body && g_variant_is_of_type(
+				    body,
+				    G_VARIANT_TYPE("(susssasa{sv}i)"))) {
+				const char *app = NULL;
+				const char *summary = NULL;
+				const char *text = NULL;
+				GVariant *hints = NULL;
+				struct dbus_notif_msg *nm;
 
-		if (uv) {
-			urg = g_variant_get_byte(uv);
-			g_variant_unref(uv);
+				g_variant_get(body, "(&su&s&s&s@as@a{sv}i)",
+					      &app, NULL, NULL, &summary,
+					      &text, NULL, &hints, NULL);
+				nm = g_new0(struct dbus_notif_msg, 1);
+				g_atomic_int_inc(&ctx->guard->refcnt);
+				nm->guard = ctx->guard;
+				snprintf(nm->app, sizeof(nm->app), "%s",
+					 app ? app : "");
+				snprintf(nm->summary, sizeof(nm->summary),
+					 "%s", summary ? summary : "");
+				snprintf(nm->body, sizeof(nm->body), "%s",
+					 text ? text : "");
+				nm->urgency = parse_notif_urgency(hints);
+				nm->ts = (int64_t)time(NULL);
+				if (hints)
+					g_variant_unref(hints);
+				g_idle_add(on_dbus_notif_idle, nm);
+			}
 		}
-		g_variant_unref(hints);
+		/* 消费全部入站 METHOD_CALL，杜绝 GDBus 回复 UnknownMethod */
+		g_object_unref(msg);
+		return NULL;
 	}
-
-	nm = g_new0(struct dbus_notif_msg, 1);
-	g_atomic_int_inc(&guard->refcnt);
-	nm->guard = guard;
-	snprintf(nm->app, sizeof(nm->app), "%s", app ? app : "");
-	snprintf(nm->summary, sizeof(nm->summary), "%s",
-		 summary ? summary : "");
-	snprintf(nm->body, sizeof(nm->body), "%s", text ? text : "");
-	nm->urgency = (int)urg;
-	nm->ts = (int64_t)time(NULL);
-	g_idle_add(on_dbus_notif_idle, nm);
+	if (ready) {
+		/* BecomeMonitor 生效后阻断一切残余入站/出站包，防总线断开 */
+		g_object_unref(msg);
+		return NULL;
+	}
 	return msg;
 }
 
+static void start_dbus_notif_monitor(struct panel_state *st);
+
+static gboolean on_dbus_mon_retry(gpointer data)
+{
+	struct panel_state *st = data;
+
+	st->dbus_retry_id = 0;
+	if (!st->destroyed &&
+	    (!st->dbus_mon || g_dbus_connection_is_closed(st->dbus_mon)))
+		start_dbus_notif_monitor(st);
+	return G_SOURCE_REMOVE;
+}
+
+static void schedule_dbus_mon_retry(struct panel_state *st)
+{
+	if (!st || st->destroyed || st->dbus_retry_id != 0)
+		return;
+	st->dbus_retry_id = g_timeout_add_seconds(2, on_dbus_mon_retry, st);
+}
+
+static void close_dbus_notif_monitor(struct panel_state *st)
+{
+	if (!st || !st->dbus_mon)
+		return;
+	if (st->dbus_closed_id) {
+		g_signal_handler_disconnect(st->dbus_mon, st->dbus_closed_id);
+		st->dbus_closed_id = 0;
+	}
+	if (st->dbus_filter_id) {
+		g_dbus_connection_remove_filter(st->dbus_mon,
+						st->dbus_filter_id);
+		st->dbus_filter_id = 0;
+	}
+	if (!g_dbus_connection_is_closed(st->dbus_mon))
+		g_dbus_connection_close_sync(st->dbus_mon, NULL, NULL);
+	g_clear_object(&st->dbus_mon);
+}
+
+static void on_dbus_mon_closed(GDBusConnection *conn, gboolean vanished,
+			       GError *err, gpointer data)
+{
+	struct panel_state *st = data;
+
+	(void)vanished;
+	(void)err;
+	if (!st || st->destroyed || st->dbus_mon != conn)
+		return;
+	close_dbus_notif_monitor(st);
+	schedule_dbus_mon_retry(st);
+}
+
+/*
+ * start_dbus_notif_monitor - 建立独立 Session Bus 监控连接并支持断线重连
+ *
+ * 必须新建独立连接并在调用 BecomeMonitor 之前挂载过滤器：
+ *   1. BecomeMonitor 会将连接切换为只读嗅探态，不能复用主进程默认总线；
+ *   2. 预先挂载过滤器消除 BecomeMonitor 返回瞬间首条 Notify 竞态引发断连。
+ */
 static void start_dbus_notif_monitor(struct panel_state *st)
 {
-	char *addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION,
-						     NULL, NULL);
+	char *addr;
 	GDBusConnection *conn;
+	struct dbus_mon_ctx *fctx;
+	guint fid;
 	GVariantBuilder b;
 	GVariant *res;
 
-	if (!addr)
+	if (!st || st->destroyed || !st->guard)
 		return;
+	if (st->dbus_mon && !g_dbus_connection_is_closed(st->dbus_mon))
+		return;
+	close_dbus_notif_monitor(st);
+
+	addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+	if (!addr) {
+		schedule_dbus_mon_retry(st);
+		return;
+	}
 	conn = g_dbus_connection_new_for_address_sync(
 		addr,
 		G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
 		G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
 		NULL, NULL, NULL);
 	g_free(addr);
-	if (!conn)
+	if (!conn) {
+		schedule_dbus_mon_retry(st);
 		return;
+	}
 
 	g_dbus_connection_set_exit_on_close(conn, FALSE);
+	fctx = g_new0(struct dbus_mon_ctx, 1);
+	g_atomic_int_inc(&st->guard->refcnt);
+	fctx->guard = st->guard;
+	fid = g_dbus_connection_add_filter(conn, on_dbus_notif_filter,
+					   fctx, dbus_mon_ctx_free);
+
 	g_variant_builder_init(&b, G_VARIANT_TYPE("as"));
 	g_variant_builder_add(
 		&b, "s",
 		"type='method_call',interface='org.freedesktop.Notifications',"
+		"member='Notify'");
+	g_variant_builder_add(
+		&b, "s",
+		"type='method_call',path='/org/freedesktop/Notifications',"
 		"member='Notify'");
 	res = g_dbus_connection_call_sync(
 		conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -509,22 +685,27 @@ static void start_dbus_notif_monitor(struct panel_state *st)
 		g_variant_new("(asu)", &b, 0U),
 		NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
 	if (!res) {
+		g_dbus_connection_remove_filter(conn, fid);
 		g_dbus_connection_close_sync(conn, NULL, NULL);
 		g_object_unref(conn);
+		schedule_dbus_mon_retry(st);
 		return;
 	}
 	g_variant_unref(res);
+	g_atomic_int_set(&fctx->ready, 1);
 
 	st->dbus_mon = conn;
-	g_atomic_int_inc(&st->guard->refcnt);
-	st->dbus_filter_id = g_dbus_connection_add_filter(
-		conn, on_dbus_notif_filter, st->guard,
-		(GDestroyNotify)guard_unref);
+	st->dbus_filter_id = fid;
+	st->dbus_closed_id = g_signal_connect(
+		conn, "closed", G_CALLBACK(on_dbus_mon_closed), st);
 }
 
 struct mako_seed_job {
 	struct panel_guard	*guard;
-	char			*json;
+	char			*hist_json;
+	char			*list_json;
+	bool			seed_history;
+	bool			mako_ok;
 	bool			dnd;
 };
 
@@ -532,12 +713,25 @@ static gboolean on_mako_seed_done(gpointer data)
 {
 	struct mako_seed_job *j = data;
 	struct panel_state *st = j->guard->st;
+	size_t added = 0;
 
 	if (g_atomic_int_get(&j->guard->alive) && st && !st->destroyed) {
-		st->dnd_active = j->dnd;
-		update_dnd_button_style(st);
-		if (j->json &&
-		    ms_notif_store_parse_mako_json(&st->notif, j->json) > 0) {
+		st->mako_seed_inflight = false;
+		if (j->mako_ok) {
+			st->dnd_active = j->dnd;
+			update_dnd_button_style(st);
+			if (j->seed_history)
+				st->mako_seeded = true;
+		}
+		if (j->seed_history) {
+			if (j->hist_json)
+				added += ms_notif_store_parse_mako_json(
+					&st->notif, j->hist_json);
+			if (j->list_json)
+				added += ms_notif_store_parse_mako_json(
+					&st->notif, j->list_json);
+		}
+		if (added > 0) {
 			schedule_notif_save(st);
 			if (st->win && gtk_widget_get_visible(st->win) &&
 			    st->active_tab == MS_PANEL_TAB_NOTIF)
@@ -546,7 +740,8 @@ static gboolean on_mako_seed_done(gpointer data)
 				st->notif_dirty = true;
 		}
 	}
-	g_free(j->json);
+	g_free(j->hist_json);
+	g_free(j->list_json);
 	guard_unref(j->guard);
 	g_free(j);
 	return G_SOURCE_REMOVE;
@@ -558,18 +753,35 @@ static gpointer mako_seed_worker(gpointer data)
 	char *bin = g_find_program_in_path("makoctl");
 
 	if (bin) {
-		char *a1[] = { bin, (char *)"history", (char *)"-j", NULL };
-		char *a2[] = { bin, (char *)"mode", NULL };
+		char *a_mode[] = { bin, (char *)"mode", NULL };
 		char *modes = NULL;
 		gint st = 0;
 
-		g_spawn_sync(NULL, a1, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
-			     NULL, NULL, &j->json, NULL, &st, NULL);
-		if (g_spawn_sync(NULL, a2, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+		if (g_spawn_sync(NULL, a_mode, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
 				 NULL, NULL, &modes, NULL, &st, NULL) &&
-		    modes) {
+		    st == 0 && modes) {
+			j->mako_ok = true;
 			j->dnd = strstr(modes, "do-not-disturb") != NULL;
 			g_free(modes);
+		}
+		if (j->seed_history) {
+			char *a_hist[] = { bin, (char *)"history",
+					   (char *)"-j", NULL };
+			char *a_list[] = { bin, (char *)"list",
+					   (char *)"-j", NULL };
+
+			st = 0;
+			if (!g_spawn_sync(NULL, a_hist, NULL,
+					  G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+					  NULL, &j->hist_json, NULL, &st,
+					  NULL) || st != 0)
+				g_clear_pointer(&j->hist_json, g_free);
+			st = 0;
+			if (!g_spawn_sync(NULL, a_list, NULL,
+					  G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+					  NULL, &j->list_json, NULL, &st,
+					  NULL) || st != 0)
+				g_clear_pointer(&j->list_json, g_free);
 		}
 		g_free(bin);
 	}
@@ -577,13 +789,18 @@ static gpointer mako_seed_worker(gpointer data)
 	return NULL;
 }
 
-static void start_mako_seed_async(struct panel_state *st)
+static void start_mako_sync_async(struct panel_state *st, bool seed_history)
 {
-	struct mako_seed_job *j = g_new0(struct mako_seed_job, 1);
+	struct mako_seed_job *j;
 	GThread *th;
 
+	if (!st || st->destroyed || !st->guard || st->mako_seed_inflight)
+		return;
+	st->mako_seed_inflight = true;
+	j = g_new0(struct mako_seed_job, 1);
 	g_atomic_int_inc(&st->guard->refcnt);
 	j->guard = st->guard;
+	j->seed_history = seed_history;
 	th = g_thread_new("ms-notif-seed", mako_seed_worker, j);
 	g_thread_unref(th);
 }
@@ -635,6 +852,12 @@ static gboolean restore_copy_btn_cb(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * flash_copy_button - 点击复制后将按钮切换为“已复制”态 900ms
+ *
+ * 使用 GObject weak pointer 追踪按钮：若 900ms 内列表被搜索/清空重建，
+ * 回调触发时 fc->btn 自动归 NULL，避免悬空指针访问已销毁按钮。
+ */
 static void flash_copy_button(GtkWidget *btn)
 {
 	GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -656,6 +879,12 @@ struct wl_copy_job {
 	size_t	len;
 };
 
+/*
+ * wl_copy_worker - 在独立线程通过管道向 wl-copy 写入剪贴板内容
+ *
+ * 所有权：接管 @data（struct wl_copy_job）及其内部 mime/data 缓冲并负责释放。
+ * 为何异步：向 wl-copy 的 stdin 写入大图 PNG 可能短时阻塞，放后台防 UI 卡顿。
+ */
 static gpointer wl_copy_worker(gpointer data)
 {
 	struct wl_copy_job *j = data;
@@ -716,6 +945,10 @@ static void on_clip_copy_clicked(GtkButton *btn, gpointer data)
 			g_free(j);
 			return;
 		}
+		/*
+		 * 写入剪贴板前登记 1.2s 自写指纹窗口：wl-paste --watch 随即会
+		 * 收到本次回写事件，on_clip_fetch_done 比对哈希后跳过重复入库。
+		 */
 		st->self_copy_hash = it->hash;
 		st->self_copy_until_us = g_get_monotonic_time() + 1200000;
 		th = g_thread_new("ms-wl-copy", wl_copy_worker, j);
@@ -949,8 +1182,16 @@ static void calc_img_fit_size(int tw, int th, int max_w, int max_h,
 
 static void close_img_viewer(struct panel_state *st)
 {
-	if (st && st->img_win)
+	if (!st)
+		return;
+	if (st->img_pic)
+		gtk_picture_set_paintable(GTK_PICTURE(st->img_pic), NULL);
+	if (st->img_win)
 		gtk_widget_set_visible(st->img_win, FALSE);
+	/* 释放原图全分辨率纹理缓存，避免常驻守护长期滞留数张 1080p/4K 位图 */
+	if (st->clip_tex_cache)
+		g_hash_table_remove_all(st->clip_tex_cache);
+	ms_trim_heap();
 }
 
 static gboolean on_img_viewer_key(GtkEventControllerKey *ctrl, guint keyval,
@@ -1060,6 +1301,10 @@ static void open_clip_image_viewer(struct panel_state *st, const char *path)
 	int th;
 	int vw;
 	int vh;
+	int max_w = PANEL_VIEW_IMG_MAX_W;
+	int max_h = PANEL_VIEW_IMG_MAX_H;
+	int mon_w = 0;
+	int mon_h = 0;
 	char meta[96];
 
 	if (!st || st->destroyed || !path || path[0] == '\0')
@@ -1068,10 +1313,22 @@ static void open_clip_image_viewer(struct panel_state *st, const char *path)
 	if (!tex)
 		return;
 	ensure_img_viewer(st);
+	/* 按当前显示器逻辑分辨率动态缩放原图灯箱上限，防止小屏溢出 */
+	if (ms_ui_monitor_logical_size(st->win, &mon_w, &mon_h)) {
+		max_w = (mon_w * 84) / 100;
+		max_h = (mon_h * 78) / 100;
+		if (max_w < 320)
+			max_w = 320;
+		if (max_w > 1600)
+			max_w = 1600;
+		if (max_h < 240)
+			max_h = 240;
+		if (max_h > 1080)
+			max_h = 1080;
+	}
 	tw = gdk_texture_get_width(tex);
 	th = gdk_texture_get_height(tex);
-	calc_img_fit_size(tw, th, PANEL_VIEW_IMG_MAX_W, PANEL_VIEW_IMG_MAX_H,
-			  &vw, &vh);
+	calc_img_fit_size(tw, th, max_w, max_h, &vw, &vh);
 	snprintf(meta, sizeof(meta),
 		 ms_i18n_is_en() ? "%d × %d · Full Image (Click / Esc)" :
 				   "%d × %d · 原图预览（点击或按 Esc 关闭）",
@@ -1359,6 +1616,13 @@ static bool run_wl_paste_bytes(char **argv, char **out_buf, size_t *out_len)
 	return *out_buf != NULL;
 }
 
+/*
+ * clip_fetch_worker - 后台抓取当前 Wayland 剪贴板载荷
+ *
+ * 优先级策略：先查 --list-types，同时存在 text/plain（或 UTF8_STRING）与
+ * image/png 时优先按文本收录（部分富文本应用会附带渲染截图）；仅含图片时
+ * 再抓取原始 image/png 字节流。完成后经 g_idle_add 移交主线程去重落盘。
+ */
 static gpointer clip_fetch_worker(gpointer data)
 {
 	struct clip_fetch_msg *m = data;
@@ -1413,6 +1677,12 @@ static gboolean on_clip_debounce_cb(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * on_clip_watch_io - 消费 wl-paste --watch 的非阻塞通知管道
+ *
+ * 一次复制常触发多条连续 selection offer，循环读空至 EAGAIN 后统一重置
+ * 65ms 防抖定时器，避免短时启动多个 wl-paste 子进程抓取同一份数据。
+ */
 static gboolean on_clip_watch_io(gint fd, GIOCondition cond, gpointer data)
 {
 	struct panel_state *st = data;
@@ -1454,6 +1724,12 @@ static gboolean on_clip_watch_io(gint fd, GIOCondition cond, gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/*
+ * start_clip_watcher - 拉起常驻 wl-paste --watch 监听子进程
+ *
+ * 让 wl-paste 每次剪贴板变化时仅向 stdout 管道输出 "1\n"（不直接吐出大块
+ * 剪贴板数据），再由主线程防抖后按需拉取，兼顾实时性与极低管道开销。
+ */
 static void start_clip_watcher(struct panel_state *st)
 {
 	char *bin = g_find_program_in_path("wl-paste");
@@ -1956,6 +2232,12 @@ static uint64_t hash_str_mix(uint64_t h, const char *s)
 	return h;
 }
 
+/*
+ * dev_snapshot_sig - 计算设备与分区快照的 64 位 FNV-1a 结构指纹
+ *
+ * 用于 3s 定时轮询前后比对：已用容量按 MiB（>> 20）取粗粒度，忽略微小
+ * 字节抖动；仅当设备列表、挂载状态或容量百分比实质变化时才重建 GTK 卡片。
+ */
 static uint64_t dev_snapshot_sig(const struct ms_dev_snapshot *snap)
 {
 	uint64_t h = 1469598103934665603ULL;
@@ -2002,6 +2284,7 @@ static gboolean on_dev_refresh_done(gpointer data)
 		st->dev_inflight = false;
 		st->dev_last_probe_us = g_get_monotonic_time();
 		if (changed) {
+			/* 移交快照内部数组所有权给主状态，置零原结构防重释 */
 			st->dev_sig = nsig;
 			ms_dev_snapshot_destroy(&st->dev);
 			st->dev = m->snap;
@@ -2101,11 +2384,15 @@ static void select_panel_tab(struct panel_state *st, enum ms_panel_tab tab)
 		gtk_stack_set_visible_child_name(GTK_STACK(st->stack),
 						 tab_name_str(tab));
 
-	if (tab == MS_PANEL_TAB_NOTIF && st->notif_dirty)
-		rebuild_notif_ui(st);
-	else if (tab == MS_PANEL_TAB_CLIP && st->clip_dirty)
+	if (tab == MS_PANEL_TAB_NOTIF) {
+		if (st->notif_dirty)
+			rebuild_notif_ui(st);
+		if (!st->dbus_mon || g_dbus_connection_is_closed(st->dbus_mon))
+			start_dbus_notif_monitor(st);
+		start_mako_sync_async(st, !st->mako_seeded);
+	} else if (tab == MS_PANEL_TAB_CLIP && st->clip_dirty) {
 		rebuild_clip_ui(st);
-	else if (tab == MS_PANEL_TAB_DEVICES) {
+	} else if (tab == MS_PANEL_TAB_DEVICES) {
 		int64_t now_us = g_get_monotonic_time();
 
 		if (st->dev_dirty)
@@ -2130,6 +2417,29 @@ static void dismiss_panel(struct panel_state *st)
 		gtk_widget_set_visible(st->win, FALSE);
 	else
 		gtk_window_close(GTK_WINDOW(st->win));
+	ms_trim_heap();
+}
+
+static void apply_panel_adaptive_size(struct panel_state *st)
+{
+	int pw = PANEL_WIDTH;
+	int ph = PANEL_HEIGHT;
+	int mon_w = 0;
+	int mon_h = 0;
+
+	if (!st || !st->root)
+		return;
+	if (ms_ui_monitor_logical_size(st->win, &mon_w, &mon_h)) {
+		int avail_w = mon_w - st->cfg.margin_side - 16;
+		int avail_h = mon_h - (st->cfg.bar_height +
+				       st->cfg.margin_top + 10) - 24;
+
+		if (avail_w > 0 && pw > avail_w)
+			pw = avail_w < 300 ? 300 : avail_w;
+		if (avail_h > 0 && ph > avail_h)
+			ph = avail_h < 280 ? 280 : avail_h;
+	}
+	gtk_widget_set_size_request(st->root, pw, ph);
 }
 
 static void present_panel(struct panel_state *st, enum ms_panel_tab tab)
@@ -2145,6 +2455,7 @@ static void present_panel(struct panel_state *st, enum ms_panel_tab tab)
 				     GTK_LAYER_SHELL_EDGE_LEFT,
 				     st->cfg.margin_side);
 	}
+	apply_panel_adaptive_size(st);
 	select_panel_tab(st, tab);
 	gtk_widget_set_visible(st->win, TRUE);
 	gtk_window_present(GTK_WINDOW(st->win));
@@ -2365,6 +2676,15 @@ static GtkWidget *build_panel_header(struct panel_state *st)
 	return hdr;
 }
 
+/*
+ * on_panel_destroy - 按严格依赖逆序回收全部资源与后台通道
+ *
+ * 销毁顺序不可随意调整：
+ *   1. 先原子置 guard->alive = 0 并清 st 指针，阻断在途异步线程回写；
+ *   2. 取消所有 GSource 定时器/IO 源，并在销毁前同步刷盘未落盘的防抖队列；
+ *   3. 终止 wl-paste 子进程、注销 D-Bus 过滤器并关闭独立监控连接；
+ *   4. 最后销毁灯箱窗口、纹理缓存、内存存储与守卫引用计数。
+ */
 static void on_panel_destroy(GtkWidget *w, gpointer data)
 {
 	struct panel_state *st = data;
@@ -2418,15 +2738,11 @@ static void on_panel_destroy(GtkWidget *w, gpointer data)
 		g_spawn_close_pid(st->clip_watch_pid);
 		st->clip_watch_pid = 0;
 	}
-	if (st->dbus_mon) {
-		if (st->dbus_filter_id) {
-			g_dbus_connection_remove_filter(st->dbus_mon,
-							st->dbus_filter_id);
-			st->dbus_filter_id = 0;
-		}
-		g_dbus_connection_close_sync(st->dbus_mon, NULL, NULL);
-		g_clear_object(&st->dbus_mon);
+	if (st->dbus_retry_id) {
+		g_source_remove(st->dbus_retry_id);
+		st->dbus_retry_id = 0;
 	}
+	close_dbus_notif_monitor(st);
 	if (st->css) {
 		gtk_style_context_remove_provider_for_display(
 			gdk_display_get_default(),
@@ -2516,8 +2832,9 @@ static void init_panel_window(GtkApplication *app, struct panel_state *st)
 		g_signal_connect(st->win, "close-request",
 				 G_CALLBACK(on_panel_close_req), st);
 
+	st->root = root;
 	gtk_widget_add_css_class(root, "ms-panel-root");
-	gtk_widget_set_size_request(root, PANEL_WIDTH, PANEL_HEIGHT);
+	apply_panel_adaptive_size(st);
 
 	st->stack = gtk_stack_new();
 	/* Cairo 渲染下关闭双页离屏混叠过渡，标签切换 0ms 瞬切零掉帧 */
@@ -2537,7 +2854,7 @@ static void init_panel_window(GtkApplication *app, struct panel_state *st)
 	rebuild_dev_ui(st);
 	select_panel_tab(st, st->active_tab);
 
-	start_mako_seed_async(st);
+	start_mako_sync_async(st, true);
 	start_dbus_notif_monitor(st);
 	start_clip_watcher(st);
 

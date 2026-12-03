@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * palette.c - 壁纸动态取色与 Material 3 (Android 17 Expressive) 色板合成引擎
+ *
+ * 算法流水线：
+ *   1. 将壁纸缩放到 64x64 像素，按 HSV 色相切分为 12 个 30° 色相桶并剔除低饱和/
+ *      极暗像素，以饱和度×明度为权重提取 3 个互不邻近的种子色与整体平均亮度。
+ *   2. 依据明暗模式、chroma_boost 与 surface_tint 生成完整 M3 表面与强调色，
+ *      所有前景/背景对均经 WCAG 2.1 相对亮度公式校核，确保正文对比度 >= 4.5:1。
+ */
 #include <errno.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <math.h>
@@ -15,12 +24,14 @@
 #define MS_MIN_VAL	0.20
 #define MS_WCAG_MIN	4.5
 
+/* HSL 色彩三元组：h ∈ [0,360)，s/l ∈ [0,1]，用于色相偏移与对比度调明暗 */
 struct ms_hsl {
 	double	h;
 	double	s;
 	double	l;
 };
 
+/* 单个 30° 色相分箱的加权 RGB 累加器，用于按权重求取每桶代表主色 */
 struct ms_hue_bin {
 	double	r;
 	double	g;
@@ -55,6 +66,11 @@ static struct ms_rgb rgb_mix(struct ms_rgb base, struct ms_rgb tint, double t)
 	return out;
 }
 
+/*
+ * linear_chan - 按 IEC 61966-2-1 sRGB 传递函数将 8 位分量反伽马线性化
+ *
+ * 阈值 0.04045 与幂指数 2.4 为 W3C WCAG 2.1 相对亮度规范的标准常量。
+ */
 static double linear_chan(uint8_t c)
 {
 	double s = c / 255.0;

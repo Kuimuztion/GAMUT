@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * default_apps_ui.c - 设置中心「默认应用」GTK4 页面与原生文件选择器集成
+ *
+ * 架构要点：
+ *   - 首次进入页面时在后台线程一次性扫描 7 大类默认应用，通过原子引用计数
+ *     (refcnt) 与 GCancellable 防止窗口提前关闭导致的悬空异步回调。
+ *   - 下拉菜单末尾提供“其他...”选项：优先调用 XDG Desktop Portal FileChooser
+ *     (遵循当前默认文件管理器 Dolphin/Nautilus)，失败时回退 GTK 对话框。
+ */
 #include <errno.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
@@ -14,14 +23,16 @@
 #include "icons.h"
 #include "thumbs.h"
 
-#define DEFAPP_ICON_PX	22
+#define DEFAPP_ICON_PX	22	/* 下拉选项行内图标固定像素尺寸（px） */
 
+/* 下拉列表条目类型：真实应用 / 探测中占位符 / 末尾自定义“其他...”触发项 */
 enum dd_item_kind {
 	DD_ITEM_APP		= 0,
 	DD_ITEM_PLACEHOLDER	= 1,
 	DD_ITEM_OTHER		= 2,
 };
 
+/* 绑定到下拉列表模型中的单行展示数据（带优先圆形图标缓存与系统图标兜底） */
 struct dd_item_info {
 	enum dd_item_kind	kind;
 	char			desktop_id[MS_ICON_ID_MAX];
@@ -32,6 +43,13 @@ struct dd_item_info {
 
 struct defapp_ui_state;
 
+/*
+ * struct defapp_cat_row - 单个默认应用分类行的下拉控件与防抖恢复状态
+ * @prev_idx:        最近一次有效应用的下拉下标；用户点“其他...”后用其恢复选中
+ * @restore_idle_id: 选中“其他...”后延后一帧恢复 prev_idx，保证可反复点击“其他”
+ * @syncing:         程序化重建下拉模型期间置 true，抑制 notify::selected 回调
+ * @picker_busy:     当前分类已有文件选择器开启时防连点重入
+ */
 struct defapp_cat_row {
 	struct defapp_ui_state	*st;
 	enum ms_defapp_cat	cat;
@@ -43,6 +61,7 @@ struct defapp_cat_row {
 	bool			picker_busy;
 };
 
+/* 活跃中的 XDG Portal DBus 文件选择会话状态，用于取消或销毁时退订信号 */
 struct portal_pick_ctx {
 	enum ms_defapp_cat	cat;
 	GDBusConnection		*bus;
@@ -492,6 +511,12 @@ static char *make_portal_req_path(GDBusConnection *bus, const char *token)
 	return path;
 }
 
+/*
+ * open_portal_file_picker - 通过 XDG Desktop Portal 拉起系统风格文件选择框
+ *
+ * 当默认文件管理器为 KDE Dolphin 时优先走 Portal，使弹窗与 KDE/Dolphin 保持
+ * 一致；严格先按预期 handle_token 订阅 Response 再调用 OpenFile 消除竞态。
+ */
 static bool open_portal_file_picker(struct defapp_cat_row *row)
 {
 	struct defapp_ui_state *st = row->st;

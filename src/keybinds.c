@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * keybinds.c - Niri config.kdl 快捷键双向解析、规范化去重与安全写回引擎
+ *
+ * 核心职责：
+ *   1. 将各种修饰键排列顺序（如 "shift+super+f"）统一规范化为 Niri 标准键串
+ *      （"Mod+Shift+F"），支撑无视顺序与大小写的冲突检测。
+ *   2. 精准定位并仅替换 ~/.config/niri/config.kdl 中的 `binds { ... }` 区块，
+ *      完整保留用户自行维护的环境变量、窗口规则与其他 KDL 配置。
+ *   3. 维护默认 Niri + Material Shell 快捷键表（自动解析当前二进制路径）。
+ */
 #include <ctype.h>
 #include <errno.h>
 #include <gio/gdesktopappinfo.h>
@@ -12,6 +22,7 @@
 
 #include "keybinds.h"
 
+/* 内置预设快捷键描述项（props 如 "repeat=false" 或 "cooldown-ms=120"） */
 struct default_kb_spec {
 	const char	*combo;
 	const char	*title;
@@ -105,6 +116,7 @@ int ms_keybind_list_remove(struct ms_keybind_list *list, size_t idx)
 	return 0;
 }
 
+/* 将单个按键名标准化为 Niri/XKB 规范大小写（单字母大写、功能键 F1..F12） */
 static void canonical_key_name(const char *tok, char *out, size_t cap)
 {
 	static const char *const known[] = {
@@ -137,6 +149,13 @@ static void canonical_key_name(const char *tok, char *out, size_t cap)
 	snprintf(out, cap, "%s", tok);
 }
 
+/*
+ * ms_keybind_normalize_combo - 将任意大小写与顺序的组合键归一为 Niri 标准串
+ *
+ * 固定修饰前缀顺序：Mod+ -> Ctrl+ -> Alt+ -> Shift+ -> 规范主键名；
+ * Super/Meta/Logo 均归一为 Mod，Control 归一为 Ctrl。
+ * 示例："shift+super+f" -> "Mod+Shift+F"。
+ */
 int ms_keybind_normalize_combo(const char *raw, char *out, size_t cap)
 {
 	char **parts;
@@ -378,6 +397,15 @@ static bool resolve_desktop_exec(const char *path, char *out, size_t cap)
 	return out[0] != '\0';
 }
 
+/*
+ * ms_keybind_set_target - 将用户输入的目标串智能转译为合规 Niri KDL 动作语句
+ *
+ * 四级自动识别：
+ *   1. 若传入 .desktop 文件：自动展开其 Exec 字段并剥离 %u/%f 等占位码；
+ *   2. 命中 Niri 内建动作前缀（focus-/toggle-/close-window 等）：直接输出动作；
+ *   3. 含管道/重定向/分号等 Shell 元字符：生成 `spawn-sh "..."`；
+ *   4. 普通命令或含空格路径：拆分 argv 并逐项转义生成 `spawn "a" "b";`。
+ */
 int ms_keybind_set_target(struct ms_keybind *kb, const char *target)
 {
 	char resolved[MS_PATH_MAX];
@@ -855,6 +883,13 @@ static bool run_niri_validate(const char *kdl_path)
 	return ok && g_spawn_check_wait_status(status, NULL);
 }
 
+/*
+ * ms_keybinds_save_kdl - 仅替换 config.kdl 中的 binds 块并经校验后原子落盘
+ *
+ * 事务保护流程：拼接保留外部所有 KDL 内容的新全文 -> 同目录 g_mkstemp 写入
+ * 临时文件 -> 若 validate_niri=true 先调用 `niri validate -c <tmp>` 验证语法
+ * -> 全部通过才执行 POSIX rename() 原子覆盖，确保任何失败绝不损坏用户配置。
+ */
 int ms_keybinds_save_kdl(const char *kdl_path,
 			 const struct ms_keybind_list *list,
 			 bool validate_niri)

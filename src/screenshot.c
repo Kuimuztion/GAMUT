@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * screenshot.c - 静默全屏截屏、冻结框选覆盖层与 Material 3 截屏提示气泡
+ *
+ * 交互与并发设计：
+ *   - 框选截屏先在打开任何 GTK 窗口前完成 screencopy 抓取，再将冻结帧绘于
+ *     Layer-Shell OVERLAY 全屏画布上，避免自身遮罩污染截图并定格动态菜单。
+ *   - 仅当存在先前框选实例时发送 SIGTERM 取消，防止连按快捷键叠出双层遮罩。
+ *   - 提示气泡通过空 Cairo 输入区域实现完全点击穿透，不干扰用户后续操作。
+ */
 #include <cairo.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
@@ -22,11 +31,13 @@
 #define SHOT_TOAST_APP_ID	MS_APP_ID ".shot-toast"
 #define SHOT_TOAST_DEFAULT_MS	3000U
 
+/* 冻结框选全屏覆盖层的绘制与鼠标拖拽状态（仅主线程访问） */
 struct region_ctx {
 	struct ms_shot_image	frame;
 	cairo_surface_t		*bg_surf;
 	struct ms_palette	pal;
 	int			notify_sec;
+	int			top_margin;
 	GtkWidget		*win;
 	GtkWidget		*area;
 	GApplication		*app;
@@ -41,6 +52,7 @@ struct region_ctx {
 	struct ms_shot_rect	crop;
 };
 
+/* 截屏完成后在屏幕右上角短暂浮现的点击穿透提示气泡状态 */
 struct toast_ctx {
 	const char		*title;
 	const char		*detail;
@@ -49,6 +61,7 @@ struct toast_ctx {
 	GApplication		*app;
 	guint			timer_id;
 	guint			timeout_ms;
+	int			top_margin;
 	bool			input_cleared;
 };
 
@@ -117,7 +130,8 @@ static void remove_region_pid(void)
 	g_free(pfile);
 }
 
-static void load_active_palette(struct ms_palette *pal, int *notify_sec_out)
+static void load_active_palette(struct ms_palette *pal, int *notify_sec_out,
+				int *top_margin_out)
 {
 	struct ms_config cfg;
 
@@ -127,6 +141,8 @@ static void load_active_palette(struct ms_palette *pal, int *notify_sec_out)
 	ms_palette_generate(&cfg, pal);
 	if (notify_sec_out)
 		*notify_sec_out = cfg.notify_timeout_sec;
+	if (top_margin_out)
+		*top_margin_out = cfg.bar_height + cfg.margin_top + 10;
 }
 
 static GdkMonitor *find_gdk_monitor(const char *output_name)
@@ -327,7 +343,8 @@ static void on_toast_activate(GApplication *app, gpointer data)
 				    GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
 	gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
 	gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-	gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_TOP, 54);
+	gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_TOP,
+			     tc->top_margin > 0 ? tc->top_margin : 54);
 	gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_RIGHT, 18);
 
 	area = gtk_drawing_area_new();
@@ -349,7 +366,7 @@ static void on_toast_activate(GApplication *app, gpointer data)
 
 static void show_passthrough_toast(const char *title, const char *detail,
 				   const struct ms_palette *pal,
-				   int notify_sec)
+				   int notify_sec, int top_margin)
 {
 	struct toast_ctx tc;
 	GtkApplication *app;
@@ -362,6 +379,7 @@ static void show_passthrough_toast(const char *title, const char *detail,
 	tc.title = title;
 	tc.detail = detail;
 	tc.pal = *pal;
+	tc.top_margin = top_margin;
 	tc.timeout_ms = notify_sec > 0 ? (guint)notify_sec * 1000U :
 					 SHOT_TOAST_DEFAULT_MS;
 
@@ -398,7 +416,9 @@ static void draw_frozen_surface(cairo_t *cr, struct region_ctx *rc,
 static void draw_hint_pill(cairo_t *cr, const struct region_ctx *rc,
 			   int area_w)
 {
-	const char *msg = "拖拽框选 · 松开自动保存 · 右键/Esc 取消";
+	const char *msg = ms_tr(
+		"拖拽框选 · 松开自动保存 · 右键/Esc 取消",
+		"Drag to select · Release to save · Right-click/Esc cancel");
 	PangoLayout *ly;
 	int tw = 0;
 	int th = 0;
@@ -638,6 +658,12 @@ static gboolean on_overlay_sigterm(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * on_region_activate - 构建绑定到原屏幕的 Layer-Shell OVERLAY 冻结框选窗口
+ *
+ * 独占键盘输入以捕获 Esc 取消，exclusive_zone=-1 确保铺满包含顶栏/Dock 的
+ * 整块显示器；绑定捕获源显示器 monitor 防止多屏下框选画布错位。
+ */
 static void on_region_activate(GApplication *app, gpointer data)
 {
 	struct region_ctx *rc = data;
@@ -720,7 +746,8 @@ static void on_region_activate(GApplication *app, gpointer data)
 static int finalize_shot_output(const struct ms_shot_image *img,
 				const struct ms_screenshot_opts *opts,
 				const char *toast_title,
-				const struct ms_palette *pal, int notify_sec)
+				const struct ms_palette *pal,
+				int notify_sec, int top_margin)
 {
 	char path[MS_PATH_MAX];
 	char detail[128];
@@ -745,7 +772,8 @@ static int finalize_shot_output(const struct ms_shot_image *img,
 		base = base ? base + 1 : path;
 		snprintf(detail, sizeof(detail), "%d×%d · %.64s",
 			 img->width, img->height, base);
-		show_passthrough_toast(toast_title, detail, pal, notify_sec);
+		show_passthrough_toast(toast_title, detail, pal, notify_sec,
+				       top_margin);
 	}
 	return 0;
 }
@@ -755,6 +783,7 @@ int ms_screenshot_run_screen(const struct ms_screenshot_opts *opts)
 	struct ms_shot_image img;
 	struct ms_palette pal;
 	int notify_sec = 3;
+	int top_margin = 54;
 	bool cursor = opts ? opts->overlay_cursor : false;
 	int ret;
 
@@ -764,11 +793,11 @@ int ms_screenshot_run_screen(const struct ms_screenshot_opts *opts)
 		fprintf(stderr, "material-shell: 全屏捕获失败 (%d)\n", ret);
 		return 1;
 	}
-	load_active_palette(&pal, &notify_sec);
+	load_active_palette(&pal, &notify_sec, &top_margin);
 	ret = finalize_shot_output(
 		&img, opts,
 		ms_tr("全屏截屏已保存并复制", "Fullscreen saved & copied"),
-		&pal, notify_sec);
+		&pal, notify_sec, top_margin);
 	ms_shot_image_free(&img);
 	if (ret != 0) {
 		fprintf(stderr, "material-shell: 保存截屏失败 (%d)\n", ret);
@@ -777,6 +806,16 @@ int ms_screenshot_run_screen(const struct ms_screenshot_opts *opts)
 	return 0;
 }
 
+/*
+ * ms_screenshot_run_region - 交互式区域截屏总控流程
+ *
+ * 关键时序不变量：
+ *   1. 先通过 PID 文件检查是否有已打开的框选层——再次触发快捷键等价于取消。
+ *   2. 必须在创建 GTK 应用或任何窗口前直接经 Wayland screencopy 冻结当前帧，
+ *      确保下拉菜单、悬浮提示与动画画面不被焦点切换打断。
+ *   3. 零拷贝将冻结像素包进 Cairo surface 作为底图；用户松手确认后按缩放比例
+ *      映射到物理像素裁剪、原子写 PNG、异步推入 wl-copy 剪贴板并弹穿透提示。
+ */
 int ms_screenshot_run_region(const struct ms_screenshot_opts *opts)
 {
 	struct region_ctx rc;
@@ -807,7 +846,7 @@ int ms_screenshot_run_region(const struct ms_screenshot_opts *opts)
 		return 1;
 	}
 
-	load_active_palette(&rc.pal, &rc.notify_sec);
+	load_active_palette(&rc.pal, &rc.notify_sec, &rc.top_margin);
 	save_region_pid();
 
 	app = gtk_application_new(SHOT_REGION_APP_ID,
@@ -838,7 +877,7 @@ int ms_screenshot_run_region(const struct ms_screenshot_opts *opts)
 	ret = finalize_shot_output(
 		&cropped, opts,
 		ms_tr("区域截屏已保存并复制", "Region saved & copied"),
-		&rc.pal, rc.notify_sec);
+		&rc.pal, rc.notify_sec, rc.top_margin);
 	ms_shot_image_free(&cropped);
 	if (ret != 0) {
 		fprintf(stderr, "material-shell: 保存区域截屏失败 (%d)\n", ret);

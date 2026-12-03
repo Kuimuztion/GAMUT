@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * launcher.c - Material 3 居中浮层应用启动器（支持拼音/关键字过滤与毫秒弹出）
+ *
+ * 性能与交互设计：
+ *   - 守护模式 (daemon_mode=true) 常驻预热应用列表与圆形图标，仅按需显隐窗口；
+ *     监听系统/用户 applications 目录变化，在后台防抖增量刷新新装应用。
+ *   - 图标采用分批空闲加载（首屏 16 枚同步，其余每批 12 枚 idle 加载）并在收尾
+ *     触发 ms_trim_heap()，消除冷启动主线程掉帧与内存滞留。
+ *   - 兼容中文输入法 preedit 组合态：处于候选态时 Enter/方向键交由输入法。
+ */
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
@@ -21,10 +31,18 @@
 #define LAUNCH_DAEMON_APP_ID	MS_APP_ID ".launcher-daemon"
 #define LAUNCH_PID_FILE		"launcher.pid"
 #define LAUNCH_DAEMON_PID_FILE	"launcher-daemon.pid"
-#define LAUNCH_ICON_BATCH	12U
-#define LAUNCH_INITIAL_SYNC	16U
-#define LAUNCH_COLS		4
+#define LAUNCH_ICON_BATCH	12U	/* 每次空闲回调最多解码加载的图标枚数 */
+#define LAUNCH_INITIAL_SYNC	16U	/* 首屏（4x4）同步预加载图标上限 */
+#define LAUNCH_COLS		4	/* 网格固定列数（键盘上下导航步长） */
 
+/*
+ * struct app_item - 单个桌面应用卡片元数据
+ * @info:        持有一份 GAppInfo 强引用，由 app_item_free 统一 unref
+ * @btn:         网格按钮本体（生命周期归 FlowBox 父容器所有）
+ * @ico_slot:    52x52 图标占位盒，供分批懒加载无抖动塞入最终图标
+ * @haystack:    预拼接并转小写的 "名称 描述 可执行名"，搜索时零分配匹配
+ * @icon_loaded: 图标是否已解码挂载，防重复加载
+ */
 struct app_item {
 	GAppInfo	*info;
 	GtkWidget	*btn;
@@ -33,9 +51,22 @@ struct app_item {
 	bool		icon_loaded;
 };
 
+/*
+ * struct launcher_state - 启动器运行时状态机
+ *
+ * 兼容三种运行形态：
+ *   1. daemon_mode=false, embedded=false: 独立一次性弹窗（关闭即退出进程）
+ *   2. daemon_mode=true,  embedded=false: 独立守护（--launcher-daemon）
+ *   3. daemon_mode=true,  embedded=true:  内嵌于 --shell-daemon（复用 IPC）
+ *
+ * 关键不变量：
+ *   - vis_items 仅存指向 items 元素的借用指针，清空 items 前须先清 vis_items。
+ *   - sel_idx 在 [-1, vis_items->len - 1] 范围内，-1 表示无选中项。
+ */
 struct launcher_state {
 	GtkApplication		*app;
 	GtkWidget		*win;
+	GtkWidget		*root;
 	GtkCssProvider		*css;
 	GtkWidget		*entry;
 	GtkWidget		*scr;
@@ -75,6 +106,12 @@ static char *launcher_pid_path(const char *fname)
 	return path;
 }
 
+/*
+ * pid_matches_arg - 校验目标 PID 存活且命令行包含指定参数
+ *
+ * 遍历 /proc/<pid>/cmdline 中以 NUL 分隔的 argv 数组，防止旧 PID 文件残留
+ * 后因内核复用了相同 PID 而误发 SIGUSR1/SIGTERM 给其他进程。
+ */
 static bool pid_matches_arg(pid_t pid, const char *expected_arg)
 {
 	char cmd_path[64];
@@ -138,6 +175,12 @@ static void remove_pid_file(const char *fname)
 	g_free(pfile);
 }
 
+/*
+ * ms_launcher_try_toggle_daemon - 尝试唤醒常驻启动器（优先统一 IPC）
+ *
+ * 优先向 --shell-daemon 投递 "launcher" 命令；若未启用统一守护，再回退到
+ * 传统独立 --launcher-daemon 的 SIGUSR1 切换路径。
+ */
 bool ms_launcher_try_toggle_daemon(void)
 {
 	pid_t pid;
@@ -260,6 +303,12 @@ static void fill_item_icon(struct app_item *it, const char *circle_dir)
 	it->icon_loaded = true;
 }
 
+/*
+ * load_icons_idle_cb - 主循环空闲时分批解码剩余应用图标
+ *
+ * 每帧仅解码 LAUNCH_ICON_BATCH (12) 枚图标，让出主线程处理键盘与滚动事件；
+ * 全部目标图标就绪后调用 ms_trim_heap() 立即归还解码峰值堆页。
+ */
 static gboolean load_icons_idle_cb(gpointer data)
 {
 	struct launcher_state *st = data;
@@ -428,6 +477,12 @@ static void set_selected_idx(struct launcher_state *st, int idx, bool scroll_to)
 		scroll_selected_into_view(st);
 }
 
+/*
+ * move_selection - 按 4 列网格步长移动键盘选中项
+ *
+ * 处理末行不满 4 列时的下移边界：若当前不在最后一行但 cur + 4 越界，则自动
+ * 吸附到最后一项（n - 1），避免末行右侧列按方向下键毫无响应。
+ */
 static void move_selection(struct launcher_state *st, int delta)
 {
 	int n = st->vis_items ? (int)st->vis_items->len : 0;
@@ -566,6 +621,13 @@ static bool entry_has_focus(struct launcher_state *st)
 	return del && foc == GTK_WIDGET(del);
 }
 
+/*
+ * on_key_pressed - 窗口捕获阶段（GTK_PHASE_CAPTURE）键盘分发器
+ *
+ * 为何必须在捕获阶段拦截：焦点常驻搜索框 GtkEntry，若等冒泡阶段处理，
+ * 方向键/Tab 会被输入框吃掉；同时必须先检查 preedit_active，确保 fcitx5
+ * 等中文输入法组合候选期间方向键与回车完整归输入法处理。
+ */
 static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
 			       guint keycode, GdkModifierType state,
 			       gpointer data)
@@ -775,6 +837,28 @@ static void repopulate_apps(struct launcher_state *st)
 	populate_apps(st);
 }
 
+static void apply_launcher_adaptive_size(struct launcher_state *st)
+{
+	int lw = 680;
+	int lh = 520;
+	int mon_w = 0;
+	int mon_h = 0;
+
+	if (!st || !st->root)
+		return;
+	if (ms_ui_monitor_logical_size(st->win, &mon_w, &mon_h)) {
+		int avail_w = mon_w - 32;
+		int avail_h = mon_h - (st->cfg.bar_height +
+				       st->cfg.margin_top + 14) - 24;
+
+		if (avail_w > 0 && lw > avail_w)
+			lw = avail_w < 360 ? 360 : avail_w;
+		if (avail_h > 0 && lh > avail_h)
+			lh = avail_h < 280 ? 280 : avail_h;
+	}
+	gtk_widget_set_size_request(st->root, lw, lh);
+}
+
 static void present_launcher(struct launcher_state *st)
 {
 	GtkAdjustment *vadj;
@@ -808,6 +892,7 @@ static void present_launcher(struct launcher_state *st)
 			GTK_WINDOW(st->win),
 			GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
 	}
+	apply_launcher_adaptive_size(st);
 	st->preedit_active = false;
 	gtk_widget_set_visible(st->win, TRUE);
 	gtk_window_present(GTK_WINDOW(st->win));
@@ -826,6 +911,12 @@ static gboolean on_bg_refresh_timer(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * on_apps_dir_changed - 监听 .desktop 目录增删改并防抖标记重建
+ *
+ * 安装/卸载软件常瞬间触发大量文件事件，合并至 1.2s 后且仅当窗口隐藏时
+ * 在后台静默重建列表（可见期间延后至下次弹出），避免界面中途闪屏跳动。
+ */
 static void on_apps_dir_changed(GFileMonitor *mon, GFile *f, GFile *other,
 				GFileMonitorEvent ev, gpointer data)
 {
@@ -1023,8 +1114,9 @@ static void build_launcher_window(GtkApplication *app,
 		g_signal_connect(st->win, "close-request",
 				 G_CALLBACK(on_daemon_close_req), st);
 
+	st->root = root;
 	gtk_widget_add_css_class(root, "ms-launch-root");
-	gtk_widget_set_size_request(root, 680, 520);
+	apply_launcher_adaptive_size(st);
 
 	gtk_widget_add_css_class(sbar, "ms-search-bar");
 	st->entry = gtk_entry_new();
@@ -1252,6 +1344,12 @@ void ms_launcher_daemon_reload(struct ms_launcher_handle *h,
 	}
 }
 
+/*
+ * ms_launcher_detach - 从统一 --shell-daemon 卸载启动器并释放全部资源
+ *
+ * 必须在 gtk_window_destroy 前先断开与 h->st 绑定的信号句柄，防止 destroy
+ * 回调再次进入 cleanup_launcher_state 或访问已释放状态结构。
+ */
 void ms_launcher_detach(struct ms_launcher_handle *h)
 {
 	GtkWidget *win;

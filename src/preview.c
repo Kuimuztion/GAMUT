@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * preview.c - 设置中心顶部实时桌面与顶栏矢量预览画布 (Cairo + Pango)
+ *
+ * 架构要点：
+ *   - 按用户当前配置实时绘制缩小版壁纸背景、悬浮胶囊岛/磨砂通栏顶栏、芯片间距
+ *     与工作区样式，保证拖动任意外观滑块时所见即所得。
+ *   - 壁纸缩略图解码通过独立 GThread + 原子序列号 (@seq) 与存活守卫 (pv_guard)
+ *     异步完成：快速连续切壁纸时旧线程产物自动丢弃，窗口销毁时零悬空回调。
+ */
 #include <cairo.h>
 #include <math.h>
 #include <pango/pangocairo.h>
@@ -34,6 +43,12 @@ static void pv_guard_unref(struct pv_guard *g)
 		g_free(g);
 }
 
+/*
+ * pixbuf_to_surface - 将 GdkPixbuf 转换为 Cairo 预乘 Alpha ARGB32 图像表面
+ *
+ * Cairo 要求各通道按 (c * a + 127) / 255 预乘，直接拷贝非预乘 RGBA 会导致半透明
+ * 边缘出现暗边或通道错位。
+ */
 static cairo_surface_t *pixbuf_to_surface(const GdkPixbuf *pb)
 {
 	int pw = gdk_pixbuf_get_width(pb);
@@ -507,6 +522,12 @@ static void fill_right_pills(const struct ms_config *cfg,
 	*cnt = n;
 }
 
+/*
+ * draw_preview_bar - 在设置页缩略壁纸画布上实时绘制顶栏微缩预览
+ *
+ * 同步反映当前 ms_config 中的岛屿/通栏形态、字号、圆角、毛玻璃透明度与启用
+ * 模块，且在极窄窗口宽度下主动隐藏左侧窗口标题芯片以防左/中/右三岛碰撞重叠。
+ */
 static void draw_preview_bar(cairo_t *cr, const struct ms_preview *pv,
 			     int w, int h)
 {
@@ -763,17 +784,20 @@ struct ms_preview *ms_preview_create(void)
 void ms_preview_update(struct ms_preview *pv, const struct ms_config *cfg,
 		       const struct ms_palette *pal)
 {
+	const char *prev_img;
+
 	if (!pv || !cfg || !pal)
 		return;
 	pv->cfg = *cfg;
 	pv->pal = *pal;
+	prev_img = ms_config_active_preview(cfg);
 
-	if (strcmp(pv->thumb_path, cfg->wallpaper) != 0) {
+	if (strcmp(pv->thumb_path, prev_img) != 0) {
 		g_clear_pointer(&pv->thumb_surf, cairo_surface_destroy);
 		snprintf(pv->thumb_path, sizeof(pv->thumb_path), "%s",
-			 cfg->wallpaper);
+			 prev_img);
 		++pv->req_seq;
-		if (cfg->wallpaper[0] != '\0' && pv->guard) {
+		if (prev_img[0] != '\0' && pv->guard) {
 			struct pv_thumb_job *job =
 				g_new0(struct pv_thumb_job, 1);
 			GThread *th;
@@ -781,8 +805,7 @@ void ms_preview_update(struct ms_preview *pv, const struct ms_config *cfg,
 			g_atomic_int_inc(&pv->guard->refcnt);
 			job->guard = pv->guard;
 			job->seq = pv->req_seq;
-			snprintf(job->path, sizeof(job->path), "%s",
-				 cfg->wallpaper);
+			snprintf(job->path, sizeof(job->path), "%s", prev_img);
 			th = g_thread_new("ms-pv-thumb", pv_thumb_worker, job);
 			g_thread_unref(th);
 		}

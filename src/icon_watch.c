@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * icon_watch.c - 应用图标后台定时巡检、新应用抢占式优先处理与持久化核验缓存
+ *
+ * 性能与调度架构：
+ *   1. 持久化核验表 (icon-verified.ini)：记录配置签名 (cfg_sig) 与目录环境签名
+ *      (env_sig)；重启或常规巡检若签名未变，零像素解码直接跳过已合规应用。
+ *   2. 抢占式调度队列：通过 GFileMonitor 实时监听系统/用户 applications 目录，
+ *      检测到新装 .desktop 立即防抖 (180ms) 插队到高优先级队列，双工作线程秒级
+ *      生成圆形图标并可选写回用户覆盖桌面项，每轮结束触发 ms_trim_heap()。
+ */
 #include <errno.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
@@ -15,10 +25,10 @@
 #include "icon_watch.h"
 #include "shell_ipc.h"
 
-#define IW_WORKERS		2
-#define IW_DEBOUNCE_MS		180
+#define IW_WORKERS		2		/* 并发图标分析渲染线程数 */
+#define IW_DEBOUNCE_MS		180		/* 目录变更防抖窗口(ms) */
 #define IW_VERIFIED_FILE	"icon-verified.ini"
-#define IW_VERIFIED_VER		1
+#define IW_VERIFIED_VER		1		/* 持久化表版本号，变更重扫 */
 
 /* ---------- 0. 持久化图标核验状态表 (icon-verified.ini) ---------- */
 
@@ -34,6 +44,7 @@ static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
 	return h;
 }
 
+/* 计算影响成品像素的配置指纹（仅 MS_PLATE_MATERIAL 模式下混入动态色板） */
 static void compute_cfg_sig(const struct ms_config *cfg,
 			    const struct ms_palette *pal,
 			    char *out, size_t cap)
@@ -60,6 +71,7 @@ static void compute_cfg_sig(const struct ms_config *cfg,
 	snprintf(out, cap, "%d|%d|%016" PRIx64, sz, (int)cfg->icon_plate, h);
 }
 
+/* 计算图标皮肤名、全部应用目录与输出目录 mtime 的综合环境指纹，支持快速跳过 */
 static void compute_env_sig(char *out, size_t cap)
 {
 	char theme[128] = "";
@@ -126,6 +138,13 @@ void ms_icon_verified_clear(struct ms_icon_verified_store *st)
 	st->cfg_sig[0] = '\0';
 }
 
+/*
+ * parse_verified_line - 解析 icon-verified.ini 单条竖线分隔核验记录
+ *
+ * 格式："ver|man|app|chk|shp|rmod|mod|inside_pct|corner_pct|sig"
+ * 示例："1|0|1|2|1|1|1|84|62|3f9a0c12be748105"
+ * 严格校验枚举范围与百分比 [0,100]，损坏条目直接忽略以触发重新核验。
+ */
 static bool parse_verified_line(const char *val,
 				struct ms_icon_verified_rec *rec)
 {
@@ -316,6 +335,12 @@ int ms_icon_verified_save(const struct ms_icon_verified_store *st)
 	return ms_icon_verified_save_to(path, st);
 }
 
+/*
+ * ms_icon_verified_compute_sig - 计算单应用源/目标文件与配置综合指纹
+ *
+ * 混入源图路径/mtime/size、成品图存在标记('O'/'N')/mtime/size、目标尺寸与
+ * 底盘模式（仅 Material 底盘混入色板主色）。任一输入变化即失效重渲染。
+ */
 bool ms_icon_verified_compute_sig(const struct ms_app_icon_entry *e,
 				  const struct ms_config *cfg,
 				  const struct ms_palette *pal,
@@ -730,6 +755,15 @@ void ms_icon_sched_stats(struct ms_icon_sched *s,
 
 /* ---------- 2. 30 秒周期 + GFileMonitor 实时抢占监听引擎 ---------- */
 
+/*
+ * struct ms_icon_watcher - 图标后台监听与双线程处理引擎核心状态
+ *
+ * 锁序规范（防止死锁）：
+ *   若需同时访问 state_lock 与 sched.lock，严格先释 state_lock 再调用
+ *   ms_icon_sched_*（sched 内部自持 sched.lock），禁止嵌套反向加锁。
+ * @scan_req: 合并的扫描请求等级（0无 / 1抢占新应用 / 2常规巡检 / 3全量强扫）
+ * @scanning: 单一扫描者互斥标志，确保同一时刻仅一个工作线程执行目录全扫
+ */
 struct ms_icon_watcher {
 	gint				refcnt;
 	gint				stopped;
@@ -813,6 +847,12 @@ static void wake_workers(struct ms_icon_watcher *w)
 	g_mutex_unlock(&w->state_lock);
 }
 
+/*
+ * can_skip_full_scan - 快路径判定是否可跳过本次磁盘目录与桌面项全扫
+ *
+ * 当环境签名（皮肤名 + 应用目录/输出目录 mtime）与配置签名均未变、且上次
+ * 已全部核验完成并无积压队列时直接返回 true，使 30s 定时巡检几乎零 I/O。
+ */
 static bool can_skip_full_scan(struct ms_icon_watcher *w, const char *env_sig,
 			       const char *cfg_sig, bool refill_normal,
 			       bool force_all)
@@ -986,6 +1026,13 @@ static int take_pending_scan(struct ms_icon_watcher *w)
 	return req;
 }
 
+/*
+ * watcher_worker_fn - 双工作线程主循环：优先响应扫描请求与高优新应用队列
+ *
+ * 执行优先级：待执行目录扫描 (sreq) > 新装应用高优队列 > 常规续传队列；
+ * 全部队列清空且本轮有实际像素处理时，落盘 all_verified 并调用 ms_trim_heap()
+ * 归还像素解码峰值内存，随后在 wake_cond 上零功耗休眠等待唤醒。
+ */
 static gpointer watcher_worker_fn(gpointer data)
 {
 	struct ms_icon_watcher *w = data;

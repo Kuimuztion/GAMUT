@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * calendar.c - Material 3 顶栏下拉大号交互式日历弹窗
+ *
+ * 运行模式：
+ *   - 统一壳层守护模式 (daemon_mode=true)：启动时预建 42 格 (6x7) 月历按钮，
+ *     点击顶栏时钟经 Unix IPC 毫秒级显隐，关闭时仅隐藏不销毁且暂停每秒跳表。
+ *   - 独立进程模式 (daemon_mode=false)：通过 calendar.pid 检测已有实例实现
+ *     再次触发即关闭的 Toggle 行为，兼容无守护运行场景。
+ */
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
@@ -16,6 +25,15 @@
 
 #define CAL_APP_ID	MS_APP_ID ".calendar"
 
+/*
+ * struct cal_state - 交互式日历弹窗状态机
+ * @day_btns:   固定 42 格（6 行 x 7 列，周日起始）复用按钮，翻月时不重建控件
+ * @day_y/m/d:  各格子当前映射的真实公历年月日（含上下月补齐日期）
+ * @view_*:     当前展示的年月
+ * @sel_*:      用户点击高亮的选中日期
+ * @tick_id:    每秒时钟跳表定时器；守护态隐藏窗口时移除以保空闲零唤醒
+ * @daemon_mode:true 表示由 --shell-daemon 托管，关闭仅隐藏且复用全局 CSS
+ */
 struct cal_state {
 	GtkWidget		*win;
 	GtkCssProvider		*css;
@@ -166,6 +184,15 @@ static void update_footer(struct cal_state *st)
 	g_free(txt);
 }
 
+/*
+ * populate_grid - 按当前 view_year/view_month 刷新 42 格月历矩阵
+ *
+ * 布局计算示例：若当月 1 日为周三（first_dow == 3，周日为 0），则
+ *   - 格 0..2 填充上月最后 3 天（标记 CSS 类 .other）；
+ *   - 格 3..3+cur_days-1 填充本月日期（周末列 i%7==0|6 标记 .weekend）；
+ *   - 剩余尾格填充下月 1 日起连续日期（标记 .other）。
+ * 当天优先应用 .today 高亮，其余已选日期应用 .selected。
+ */
 static void populate_grid(struct cal_state *st)
 {
 	GDateTime *now = g_date_time_new_now_local();
@@ -327,6 +354,12 @@ static void on_day_clicked(GtkButton *btn, gpointer data)
 	populate_grid(st);
 }
 
+/*
+ * dismiss_calendar - 收起日历弹窗
+ *
+ * 守护态下仅隐藏窗口并立即停掉 1Hz 时钟跳表定时器，消除后台无谓重绘；
+ * 独立进程模式下关闭主窗以正常退出进程并清理 calendar.pid。
+ */
 static void dismiss_calendar(struct cal_state *st)
 {
 	if (!st || !st->win)

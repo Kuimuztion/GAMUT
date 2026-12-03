@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * config.c - Material Shell 全量用户配置默认值、范围钳位与 INI 持久化
+ *
+ * 不变量与兼容性：
+ *   - struct ms_config 为纯值类型，无内嵌堆指针，可安全按值拷贝跨线程传递。
+ *   - 加载任何外部或旧版 settings.ini 后均强制经过 ms_config_clamp()，确保
+ *     下游渲染器、Niri KDL 生成器与 UI 控件绝不会读到越界数值或非法枚举。
+ *   - 通过 layout.config_version 递增版本号执行向后兼容的默认功能位迁移。
+ */
 #include <errno.h>
 #include <glib.h>
 #include <stdio.h>
@@ -94,7 +103,11 @@ void ms_config_defaults(struct ms_config *cfg)
 	cfg->win_radius = 16;
 	cfg->win_gaps = 16;
 	cfg->win_col_width = 0.50;
+	cfg->win_center_col = MS_CENTER_NEVER;
 	cfg->notify_timeout_sec = 3;
+	cfg->wall_kind = MS_WALL_STATIC;
+	cfg->wall_auto_rotate = false;
+	cfg->wall_rotate_min = 10;
 }
 
 void ms_config_clamp(struct ms_config *cfg)
@@ -159,9 +172,18 @@ void ms_config_clamp(struct ms_config *cfg)
 	cfg->win_radius = clamp_int(cfg->win_radius, 0, 28);
 	cfg->win_gaps = clamp_int(cfg->win_gaps, 0, 32);
 	cfg->win_col_width = clamp_double(cfg->win_col_width, 0.33, 1.00);
+	if (cfg->win_center_col < MS_CENTER_NEVER ||
+	    cfg->win_center_col > MS_CENTER_ALWAYS)
+		cfg->win_center_col = MS_CENTER_NEVER;
 	if (cfg->notify_timeout_sec != 0 && cfg->notify_timeout_sec != 3 &&
 	    cfg->notify_timeout_sec != 5 && cfg->notify_timeout_sec != 8)
 		cfg->notify_timeout_sec = 3;
+	if (cfg->wall_kind != MS_WALL_STATIC && cfg->wall_kind != MS_WALL_LIVE)
+		cfg->wall_kind = MS_WALL_STATIC;
+	if (cfg->wall_rotate_min != 2 && cfg->wall_rotate_min != 6 &&
+	    cfg->wall_rotate_min != 10 && cfg->wall_rotate_min != 20 &&
+	    cfg->wall_rotate_min != 30)
+		cfg->wall_rotate_min = 10;
 }
 
 int ms_config_dir(char *buf, size_t cap)
@@ -198,6 +220,7 @@ static void read_double_key(GKeyFile *kf, const char *grp, const char *key,
 		*out = g_key_file_get_double(kf, grp, key, NULL);
 }
 
+/* 读取全部枚举型配置项，未知字符串统一静默回落到安全默认值 */
 static void read_enums(GKeyFile *kf, struct ms_config *cfg)
 {
 	char *str;
@@ -263,6 +286,15 @@ static void read_enums(GKeyFile *kf, struct ms_config *cfg)
 			cfg->ui_lang = MS_LANG_ZH_CN;
 		g_free(str);
 	}
+
+	str = g_key_file_get_string(kf, "theme", "wall_kind", NULL);
+	if (str) {
+		if (strcmp(str, "live") == 0)
+			cfg->wall_kind = MS_WALL_LIVE;
+		else
+			cfg->wall_kind = MS_WALL_STATIC;
+		g_free(str);
+	}
 }
 
 static void read_strings_and_seeds(GKeyFile *kf, struct ms_config *cfg)
@@ -323,6 +355,48 @@ static void read_strings_and_seeds(GKeyFile *kf, struct ms_config *cfg)
 	}
 }
 
+static void read_wallpaper_keys(GKeyFile *kf, struct ms_config *cfg)
+{
+	char *s;
+
+	if (g_key_file_has_key(kf, "wallpaper", "auto_rotate", NULL))
+		cfg->wall_auto_rotate = g_key_file_get_boolean(
+			kf, "wallpaper", "auto_rotate", NULL);
+	read_int_key(kf, "wallpaper", "rotate_minutes", &cfg->wall_rotate_min);
+
+	s = g_key_file_get_string(kf, "theme", "live_wallpaper", NULL);
+	if (s) {
+		if (g_file_test(s, G_FILE_TEST_IS_DIR))
+			copy_str(cfg->live_wallpaper,
+				 sizeof(cfg->live_wallpaper), s);
+		g_free(s);
+	}
+	s = g_key_file_get_string(kf, "theme", "live_preview", NULL);
+	if (s) {
+		if (g_file_test(s, G_FILE_TEST_IS_REGULAR))
+			copy_str(cfg->live_preview,
+				 sizeof(cfg->live_preview), s);
+		g_free(s);
+	}
+	s = g_key_file_get_string(kf, "wallpaper", "steam_we_dir", NULL);
+	if (s) {
+		copy_str(cfg->steam_we_dir, sizeof(cfg->steam_we_dir), s);
+		g_free(s);
+	}
+	s = g_key_file_get_string(kf, "wallpaper", "steam_we_assets", NULL);
+	if (s) {
+		copy_str(cfg->steam_we_assets, sizeof(cfg->steam_we_assets), s);
+		g_free(s);
+	}
+}
+
+/*
+ * ms_config_load_from - 从 INI 文件加载配置并执行全字段安全钳制
+ *
+ * 先填入 ms_config_defaults() 再逐段覆盖，确保旧版配置文件缺少新增键时平滑
+ * 升级；文件不存在视为首次运行返回 0。读取完成后必定调用 ms_config_clamp()
+ * 兜底，防止手动编辑 settings.ini 引入越界尺寸、非法枚举或 NaN 浮点值。
+ */
 int ms_config_load_from(const char *path, struct ms_config *cfg)
 {
 	GKeyFile *kf;
@@ -404,7 +478,13 @@ int ms_config_load_from(const char *path, struct ms_config *cfg)
 	read_int_key(kf, "system", "win_radius", &cfg->win_radius);
 	read_int_key(kf, "system", "win_gaps", &cfg->win_gaps);
 	read_double_key(kf, "system", "win_col_width", &cfg->win_col_width);
+	if (g_key_file_has_key(kf, "system", "win_center_col", NULL)) {
+		int cc = g_key_file_get_integer(kf, "system",
+						"win_center_col", NULL);
+		cfg->win_center_col = (enum ms_center_col)cc;
+	}
 	read_int_key(kf, "system", "notify_timeout", &cfg->notify_timeout_sec);
+	read_wallpaper_keys(kf, cfg);
 
 	ms_config_clamp(cfg);
 out_free:
@@ -461,6 +541,13 @@ static const char *dock_mode_name(enum ms_dock_mode mode)
 	}
 }
 
+/*
+ * ms_config_save_to - 将完整内存配置序列化为分层 INI 并原子写入磁盘
+ *
+ * 按 theme/layout/typography/glass/icons/ui/system/wallpaper/palette 九个逻辑
+ * 分组写出，自动递归创建父目录并借助 g_key_file_save_to_file 原子落盘，
+ * 避免多守护进程并发读取 settings.ini 时出现半写内容。
+ */
 int ms_config_save_to(const char *path, const struct ms_config *cfg)
 {
 	GKeyFile *kf;
@@ -484,6 +571,15 @@ int ms_config_save_to(const char *path, const struct ms_config *cfg)
 	if (cfg->wallpaper[0] != '\0')
 		g_key_file_set_string(kf, "theme", "wallpaper",
 				      cfg->wallpaper);
+	g_key_file_set_string(kf, "theme", "wall_kind",
+			      cfg->wall_kind == MS_WALL_LIVE ?
+			      "live" : "static");
+	if (cfg->live_wallpaper[0] != '\0')
+		g_key_file_set_string(kf, "theme", "live_wallpaper",
+				      cfg->live_wallpaper);
+	if (cfg->live_preview[0] != '\0')
+		g_key_file_set_string(kf, "theme", "live_preview",
+				      cfg->live_preview);
 	g_key_file_set_double(kf, "theme", "chroma_boost", cfg->chroma_boost);
 	g_key_file_set_double(kf, "theme", "surface_tint", cfg->surface_tint);
 
@@ -555,8 +651,21 @@ int ms_config_save_to(const char *path, const struct ms_config *cfg)
 	g_key_file_set_integer(kf, "system", "win_gaps", cfg->win_gaps);
 	g_key_file_set_double(kf, "system", "win_col_width",
 			      cfg->win_col_width);
+	g_key_file_set_integer(kf, "system", "win_center_col",
+			       (int)cfg->win_center_col);
 	g_key_file_set_integer(kf, "system", "notify_timeout",
 			       cfg->notify_timeout_sec);
+
+	g_key_file_set_boolean(kf, "wallpaper", "auto_rotate",
+			       cfg->wall_auto_rotate);
+	g_key_file_set_integer(kf, "wallpaper", "rotate_minutes",
+			       cfg->wall_rotate_min);
+	if (cfg->steam_we_dir[0] != '\0')
+		g_key_file_set_string(kf, "wallpaper", "steam_we_dir",
+				      cfg->steam_we_dir);
+	if (cfg->steam_we_assets[0] != '\0')
+		g_key_file_set_string(kf, "wallpaper", "steam_we_assets",
+				      cfg->steam_we_assets);
 
 	g_key_file_set_double(kf, "palette", "wall_luma", cfg->wall_luma);
 	for (i = 0; i < MS_SEED_COUNT; ++i) {
@@ -605,6 +714,11 @@ int ms_config_save(const struct ms_config *cfg)
 	return ms_config_save_to(path, cfg);
 }
 
+/*
+ * extract_plasma_image - 从 KDE Plasma 配置单行中提取有效壁纸本地路径
+ *
+ * 同时兼容普通路径与 `file://` URI（处理空格/中文百分号编码），并核验文件存在。
+ */
 static bool extract_plasma_image(const char *line, char *buf, size_t cap)
 {
 	const char *val;
@@ -676,6 +790,15 @@ bool ms_config_effective_dark(const struct ms_config *cfg)
 		return false;
 	/* 自动模式：壁纸平均相对亮度低于 0.52 时启用深色主题 */
 	return cfg->wall_luma < 0.52;
+}
+
+const char *ms_config_active_preview(const struct ms_config *cfg)
+{
+	if (!cfg)
+		return "";
+	if (cfg->wall_kind == MS_WALL_LIVE && cfg->live_preview[0] != '\0')
+		return cfg->live_preview;
+	return cfg->wallpaper;
 }
 
 bool ms_strip_deleted_suffix(char *path)

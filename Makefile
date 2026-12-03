@@ -8,7 +8,10 @@ PREFIX ?= /usr/local
 CC ?= gcc
 
 PKGS := gtk4 gtk4-layer-shell-0 gdk-pixbuf-2.0 gio-2.0 gio-unix-2.0 \
-	wayland-client
+	wayland-client epoxy gstreamer-1.0 gstreamer-app-1.0 \
+	gstreamer-video-1.0 liblz4 json-glib-1.0
+INC_DIR := include
+HDRS := $(wildcard $(INC_DIR)/*.h)
 GEN_DIR := build/gen
 GAMMA_XML := protocols/wlr-gamma-control-unstable-v1.xml
 GAMMA_HDR := $(GEN_DIR)/wlr-gamma-control-unstable-v1-client-protocol.h
@@ -23,11 +26,13 @@ PROTO_HDRS := $(GAMMA_HDR) $(SHOT_HDR) $(ICON_HDR)
 CORE_SRCS := src/config.c src/i18n.c src/palette.c src/render.c src/icons.c \
 	src/icon_watch.c src/niri_ws.c src/thumbs.c src/sys_ctrl.c \
 	src/default_apps.c src/shot_core.c src/dock_model.c src/shell_ipc.c \
-	src/keybinds.c src/panel_core.c src/win_key.c
+	src/keybinds.c src/panel_core.c src/win_key.c src/wall_lib.c \
+	src/we_pkg.c src/we_shader.c src/we_puppet.c src/we_particles.c
 UI_SRCS := src/theme_css.c src/preview.c src/icon_ui.c src/sys_ui.c \
 	src/default_apps_ui.c src/keybinds_ui.c src/dev_ui.c src/calendar.c \
 	src/launcher.c src/dock.c src/quick_panel.c src/shell_daemon.c \
-	src/screenshot.c src/app.c src/main.c
+	src/screenshot.c src/we_video.c src/we_scene.c \
+	src/wall_daemon.c src/wall_ui.c src/app.c src/main.c
 ALL_SRCS := $(CORE_SRCS) $(UI_SRCS)
 TEST_SRCS := $(CORE_SRCS) tests/test_core.c
 
@@ -38,9 +43,9 @@ PKG_CFLAGS := $(shell pkg-config --cflags $(PKGS) | sed 's/-I/-isystem /g') \
 	-isystem $(GEN_DIR)
 PKG_LIBS := $(shell pkg-config --libs $(PKGS)) -lm
 
-REL_CFLAGS := -std=gnu17 -O2 $(WARN_FLAGS) $(PKG_CFLAGS)
+REL_CFLAGS := -std=gnu17 -O2 $(WARN_FLAGS) -I$(INC_DIR) $(PKG_CFLAGS)
 DBG_CFLAGS := -std=gnu17 -g -O0 $(WARN_FLAGS) -fno-omit-frame-pointer \
-	$(PKG_CFLAGS)
+	-I$(INC_DIR) $(PKG_CFLAGS)
 SAN_FLAGS := -fsanitize=address,undefined
 
 REL_OBJS := $(patsubst src/%.c,build/rel/%.o,$(ALL_SRCS)) \
@@ -96,15 +101,15 @@ debug: build/dbg/$(TARGET)
 build/dbg/$(TARGET): $(DBG_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(PKG_LIBS)
 
-build/rel/%.o: src/%.c $(wildcard src/*.h) $(PROTO_HDRS)
+build/rel/%.o: src/%.c $(HDRS) $(PROTO_HDRS)
 	@mkdir -p build/rel
 	$(CC) $(REL_CFLAGS) $(CFLAGS) -c -o $@ $<
 
-build/dbg/%.o: src/%.c $(wildcard src/*.h) $(PROTO_HDRS)
+build/dbg/%.o: src/%.c $(HDRS) $(PROTO_HDRS)
 	@mkdir -p build/dbg
 	$(CC) $(DBG_CFLAGS) $(CFLAGS) -c -o $@ $<
 
-test: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(wildcard src/*.h)
+test: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(HDRS)
 	@mkdir -p build/rel
 	$(CC) -std=gnu17 -O2 $(PKG_CFLAGS) -c -o build/rel/gamma_proto.o \
 		$(GAMMA_SRC)
@@ -114,7 +119,7 @@ test: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(wi
 		build/rel/gamma_proto.o build/rel/shot_proto.o $(PKG_LIBS)
 	./$(TEST_BIN)
 
-test-debug: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(wildcard src/*.h)
+test-debug: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(HDRS)
 	@mkdir -p build/dbg
 	$(CC) -std=gnu17 -g -O0 $(PKG_CFLAGS) -c -o build/dbg/gamma_proto.o \
 		$(GAMMA_SRC)
@@ -125,7 +130,7 @@ test-debug: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.
 		$(PKG_LIBS)
 	./build/test_core_dbg
 
-test-san: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(wildcard src/*.h)
+test-san: $(CORE_SRCS) $(GAMMA_SRC) $(SHOT_SRC) $(PROTO_HDRS) tests/test_core.c $(HDRS)
 	@mkdir -p build/dbg
 	$(CC) -std=gnu17 -g -O0 $(SAN_FLAGS) $(PKG_CFLAGS) \
 		-c -o build/dbg/gamma_proto_san.o $(GAMMA_SRC)
@@ -143,7 +148,7 @@ check-width:
 		for n, s in enumerate(open(p, encoding="utf-8"), 1) \
 		if (w := sum(2 if u.east_asian_width(c) in "WF" else 1 \
 			for c in s.rstrip("\n").expandtabs(8))) > 80]; \
-		sys.exit(err)' src/*.c src/*.h tests/*.c
+		sys.exit(err)' src/*.c include/*.h tests/*.c
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)

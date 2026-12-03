@@ -1,10 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * theme_css.c - Material 3 (Android 17 Expressive) 全局 GTK4 CSS 样式表生成器
+ *
+ * 设计理念：
+ *   - 全部颜色通过 `@define-color a_*` 语义令牌注入，切换壁纸或明暗主题时仅需
+ *     重新生成并加载同一 GtkCssProvider，所有设置中心与壳层浮层瞬时换肤。
+ *   - 覆盖导航侧栏、分段按钮、卡片列表圆角组、壁纸画廊、Beta 兼容提示横幅、
+ *     日历弹窗、启动器、底部 Dock 与三合一快捷面板的完整视觉规范。
+ */
 #include <gio/gio.h>
 #include <gtk/gtk.h>
 #include <string.h>
 
 #include "config.h"
+#include "shell_ipc.h"
 #include "theme_css.h"
 
 static void emit_rgb(GString *out, const char *name, struct ms_rgb c)
@@ -16,10 +26,19 @@ static void emit_rgb(GString *out, const char *name, struct ms_rgb c)
 static void emit_rgba(GString *out, const char *name,
 		      struct ms_rgb c, double a)
 {
-	g_string_append_printf(out, "@define-color %s rgba(%u,%u,%u,%.3f);\n",
-			       name, c.r, c.g, c.b, a);
+	char abuf[32];
+
+	ms_ascii_fmt_double(abuf, sizeof(abuf), "%.3f", a);
+	g_string_append_printf(out, "@define-color %s rgba(%u,%u,%u,%s);\n",
+			       name, c.r, c.g, c.b, abuf);
 }
 
+/*
+ * emit_tokens - 将 26 个 Material 3 语义色与交互态透明层导出为 CSS 变量
+ *
+ * 深色模式下提高 hover/press 叠层与阴影不透明度（0.12/0.20/0.36），浅色模式
+ * 采用更克制的透明度（0.08/0.14/0.14），确保两套主题具备一致视觉层级。
+ */
 static void emit_tokens(GString *css, const struct ms_palette *p)
 {
 	double hover_a = p->dark ? 0.12 : 0.08;
@@ -60,6 +79,7 @@ static void emit_tokens(GString *css, const struct ms_palette *p)
 	emit_rgba(css, "a_overlay_bg", p->surface, p->dark ? 0.94 : 0.96);
 }
 
+/* 追加主窗口、标题栏、左侧导航栏与卡片分组列表基础排版样式 */
 static void append_layout_rules(GString *css, const char *font_family)
 {
 	const char *ff = (font_family && font_family[0] != '\0') ?
@@ -198,6 +218,8 @@ static void append_layout_rules(GString *css, const char *font_family)
 		"}\n");
 }
 
+/* 追加主/次/轮廓/分段按钮与左侧导航指示药丸的交互状态样式 */
+/* 按钮家族（primary/tonal/outlined/danger）、左侧导航胶囊与分段控件样式 */
 static void append_button_and_nav_rules(GString *css)
 {
 	g_string_append(css,
@@ -318,6 +340,8 @@ static void append_button_and_nav_rules(GString *css)
 		"}\n");
 }
 
+/* 追加下拉框、弹出菜单与输入框的 Material 3 表面层级与圆角样式 */
+/* 输入框、下拉框、Popover 弹出菜单与快捷键录键胶囊/Toast 气泡样式 */
 static void append_controls_and_popover_rules(GString *css)
 {
 	g_string_append(css,
@@ -495,6 +519,8 @@ static void append_controls_and_popover_rules(GString *css)
 		"}\n");
 }
 
+/* 追加滑块、开关、壁纸画廊卡片及动态壁纸 Beta 徽章/兼容横幅样式 */
+/* 滑块、开关、壁纸缩略图卡片、Beta 徽章与场景壁纸兼容提示横幅样式 */
 static void append_slider_switch_wall_rules(GString *css)
 {
 	g_string_append(css,
@@ -593,11 +619,50 @@ static void append_slider_switch_wall_rules(GString *css)
 		"  color: @a_fg;\n"
 		"  margin-top: 4px;\n"
 		"}\n"
+		".ms-wall-sub {\n"
+		"  font-size: 10px;\n"
+		"  font-weight: 500;\n"
+		"  color: @a_muted;\n"
+		"}\n"
+		".ms-wall-type-chip {\n"
+		"  background-color: @a_overlay_bg;\n"
+		"  color: @a_pri;\n"
+		"  border: 1px solid @a_out_hi;\n"
+		"  border-radius: 999px;\n"
+		"  padding: 2px 8px;\n"
+		"  font-size: 10px;\n"
+		"  font-weight: 700;\n"
+		"}\n"
 		".ms-wall-thumb {\n"
 		"  border-radius: 11px;\n"
+		"}\n"
+		".ms-beta-badge {\n"
+		"  background-color: @a_ter_c;\n"
+		"  color: @a_on_ter_c;\n"
+		"  border-radius: 999px;\n"
+		"  padding: 1px 8px;\n"
+		"  font-size: 10px;\n"
+		"  font-weight: 700;\n"
+		"  letter-spacing: 0.4px;\n"
+		"}\n"
+		".ms-compat-note {\n"
+		"  font-size: 11px;\n"
+		"  font-weight: 500;\n"
+		"  color: @a_ter;\n"
+		"  margin-top: 2px;\n"
+		"}\n"
+		".ms-compat-banner {\n"
+		"  background-color: @a_ter_c;\n"
+		"  color: @a_on_ter_c;\n"
+		"  border-radius: 14px;\n"
+		"  padding: 8px 14px;\n"
+		"  font-size: 12px;\n"
+		"  font-weight: 500;\n"
 		"}\n");
 }
 
+/* 追加图标管理行、状态徽章及大号下拉日历弹窗的透明外框与高亮样式 */
+/* 图标仓库预览网格与顶部下拉大号日历弹窗（Hero 时钟/6x7 网格）样式 */
 static void append_icon_and_calendar_rules(GString *css)
 {
 	g_string_append(css,
@@ -755,6 +820,8 @@ static void append_icon_and_calendar_rules(GString *css)
 		"}\n");
 }
 
+/* 追加应用启动器、底部 Dock 任务栏、三合一快捷面板与进度条完整样式 */
+/* 应用启动器网格、底部悬浮 Dock 栏、进度条与三合一快捷中心面板样式 */
 static void append_launcher_and_progress_rules(GString *css)
 {
 	g_string_append(css,
@@ -1369,6 +1436,12 @@ static void append_launcher_and_progress_rules(GString *css)
 		"}\n");
 }
 
+/*
+ * ms_theme_css_apply - 组装完整 M3 样式表并热加载到目标 GtkCssProvider
+ *
+ * 同时同步 gtk-interface-color-scheme，使 GTK4 内置弹出菜单与系统图标能随
+ * Material Shell 深浅色状态自动切换配色。
+ */
 void ms_theme_css_apply(GtkCssProvider *provider,
 			const struct ms_palette *pal,
 			const char *font_family)
@@ -1436,6 +1509,13 @@ static void free_watch_ctx(gpointer data, GClosure *closure)
 	g_free(data);
 }
 
+/*
+ * ms_theme_watch_settings - 监听配置目录以实时捕获 settings.ini 变更
+ *
+ * 为何监听目录而非单文件：ms_config_save 采用原子写入（临时文件 + rename），
+ * 会替换 settings.ini 的 inode；若监听单文件会在首次保存后失效，监听父目录
+ * 并按文件名过滤即可稳定捕获每一次保存事件。
+ */
 GFileMonitor *ms_theme_watch_settings(void (*cb)(void *), void *user_data)
 {
 	char dir[MS_PATH_MAX];
@@ -1457,4 +1537,48 @@ GFileMonitor *ms_theme_watch_settings(void (*cb)(void *), void *user_data)
 			      G_CALLBACK(on_settings_dir_changed),
 			      ctx, free_watch_ctx, G_CONNECT_DEFAULT);
 	return mon;
+}
+
+bool ms_ui_monitor_logical_size(GtkWidget *ref_win, int *out_w, int *out_h)
+{
+	GdkDisplay *disp = ref_win ? gtk_widget_get_display(ref_win)
+				   : gdk_display_get_default();
+	GdkMonitor *mon = NULL;
+	GdkRectangle geo;
+
+	if (!disp)
+		return false;
+	if (ref_win && GTK_IS_NATIVE(ref_win)) {
+		GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(ref_win));
+
+		if (surf)
+			mon = gdk_display_get_monitor_at_surface(disp, surf);
+	}
+	if (!mon) {
+		GListModel *mons = gdk_display_get_monitors(disp);
+
+		if (mons && g_list_model_get_n_items(mons) > 0) {
+			mon = g_list_model_get_item(mons, 0);
+			if (mon) {
+				gdk_monitor_get_geometry(mon, &geo);
+				g_object_unref(mon);
+				if (geo.width > 0 && geo.height > 0) {
+					if (out_w)
+						*out_w = geo.width;
+					if (out_h)
+						*out_h = geo.height;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+	gdk_monitor_get_geometry(mon, &geo);
+	if (geo.width <= 0 || geo.height <= 0)
+		return false;
+	if (out_w)
+		*out_w = geo.width;
+	if (out_h)
+		*out_h = geo.height;
+	return true;
 }

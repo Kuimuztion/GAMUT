@@ -1,5 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * sys_ctrl.c - 系统级硬件与桌面后端控制层（显示/色彩/音频/网络/蓝牙/会话）
+ *
+ * 子系统划分：
+ *   1. Niri 显示器硬件模式 JSON 解析与探测（去重 EDID 模式并计算极值区间）。
+ *   2. 全局深浅色同步（Portal gsettings、GTK3/4 颜色与 KDE 主题）。
+ *   3. 屏幕亮度/对比度（内核背光 brightnessctl / 外接屏 DDC/CI 原子合并线程）。
+ *   4. 原生 Wayland zwlr_gamma_control_v1 16-bit 硬件 Gamma LUT 色温与饱和度
+ *      守护/进程内工作线程（退出前强制恢复线性 Gamma 防偏色残留）。
+ *   5. PipeWire (wpctl) 声音输出/麦克风设备列表解析与原子合并音量控制。
+ *   6. nmcli 网络/Wi-Fi、sysfs 防挂起蓝牙探测、主机环境读取及无特权会话操作。
+ */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
@@ -21,15 +34,28 @@
 
 #define GAMMA_PID_FILE	"gamma-daemon.pid"
 
+/* 独立 --gamma-daemon 信号标志（仅在 async-signal-safe 处理函数中写入） */
 static volatile sig_atomic_t g_gamma_stop;
 static volatile sig_atomic_t g_gamma_reload;
 
+/* DDC/CI 硬件亮度与对比度原子合并状态：拖动滑块仅下发最新值防 I2C 总线拥堵 */
 static gint g_ddc_busy;
 static gint g_bright_target = -1;
 static gint g_contrast_target = -1;
 
+/* 音频音量原子合并状态：拖动滑块时仅下发最新目标，防止子进程堆积 */
+static gint g_audio_vol_busy;
+static gint g_sink_vol_target = -1;
+static gint g_src_vol_target = -1;
+
 /* ---------- 1. Niri 显示器硬件与支持模式 JSON 解析 ---------- */
 
+/*
+ * find_matching_delim - 在跳过字符串字面量与转义符的前提下匹配成对 JSON 定界符
+ *
+ * 用于从 `niri msg --json outputs` 切片出单个显示器对象或 modes 数组边界，避免
+ * 显示器型号名称中意外出现 `{}`/`[]` 字符导致截断错误。
+ */
 static const char *find_matching_delim(const char *start, char open_c,
 				       char close_c)
 {
@@ -726,6 +752,13 @@ static void apply_vcp_sync(const char *code, int val)
 	g_free(ddc);
 }
 
+/*
+ * ddc_worker_thread - 亮度/对比度硬件控制的原子合并消费线程
+ *
+ * 设计要点：拖动滑块瞬间可能触发数十次回调，主线程仅覆写原子目标变量；
+ * 本线程每次通过 exchange(-1) 取走最新目标值并下发 brightnessctl 或 ddcutil，
+ * 退出前二次校验防漏发，彻底消除 DDC I2C 总线排队积压与卡顿。
+ */
 static gpointer ddc_worker_thread(gpointer data)
 {
 	(void)data;
@@ -934,6 +967,12 @@ static void kelvin_to_rgb(int kelvin, double *r, double *g, double *b)
 	*b = fmin(fmax(bv / 255.0, 0.0), 1.0);
 }
 
+/*
+ * apply_vibrance_curve - 对归一化亮度 x∈[0,1] 施加 S 型鲜明对比/降饱和曲线
+ *
+ * sat > 1.0 时向三次 Hermite smoothstep (3x² - 2x³) 混合增强画面通透感；
+ * sat < 1.0 时向 0.5 中灰收敛柔和降饱和；接近 1.0 时直接原样返回零失真。
+ */
 static double apply_vibrance_curve(double x, double sat)
 {
 	if (fabs(sat - 1.0) < 0.005)
@@ -947,6 +986,13 @@ static double apply_vibrance_curve(double x, double sat)
 	return 0.5 + (x - 0.5) * (0.40 + 0.60 * sat);
 }
 
+/*
+ * push_gamma_lut - 构建 R/G/B 三通道 16-bit 硬件 Gamma 表并提交至合成器
+ *
+ * 通过 Linux memfd_create 创建匿名共享内存文件，依次写入 3*n 个 uint16_t
+ *（先全部 R，再全部 G，最后全部 B），lseek 归零后经 zwlr_gamma_control_v1
+ * 传递 fd；无硬件背光后端时自动叠乘软件亮度系数 br 实现无缝调光。
+ */
 static void push_gamma_lut(struct gamma_ctx *ctx, struct gamma_out *go,
 			   bool identity)
 {
@@ -1212,6 +1258,12 @@ static void notify_gamma_pipe(struct ms_gamma_worker *w)
 	}
 }
 
+/*
+ * gamma_worker_main - 嵌入 --shell-daemon 内的独立 Wayland Gamma 线程循环
+ *
+ * 同时 poll Wayland 显示 fd 与自建匿名唤醒管道 wake_fds[0]：空闲时阻塞休眠
+ * 零 CPU 唤醒，配置更新或退出时主线程往管道写 1 字节瞬间唤醒刷表并线性复位。
+ */
 static gpointer gamma_worker_main(gpointer data)
 {
 	struct ms_gamma_worker *w = data;
@@ -1316,4 +1368,695 @@ void ms_sys_gamma_worker_stop(struct ms_gamma_worker *w)
 	if (w->wake_fds[1] >= 0)
 		close(w->wake_fds[1]);
 	g_free(w);
+}
+
+/* ---------- 5. PipeWire 声音输出与麦克风设备控制 (wpctl) ---------- */
+
+/* 跳过 wpctl 树状输出行首空白与 UTF-8 制表符 (U+2500..U+257F: 0xE2 0x94 xx) */
+static const char *skip_wpctl_tree_prefix(const char *p)
+{
+	while (*p) {
+		if (*p == ' ' || *p == '\t' || *p == '\r') {
+			++p;
+			continue;
+		}
+		if ((unsigned char)p[0] == 0xE2 &&
+		    (unsigned char)p[1] == 0x94 && p[2] != '\0') {
+			p += 3;
+			continue;
+		}
+		break;
+	}
+	return p;
+}
+
+static bool parse_wpctl_dev_line(const char *p, struct ms_audio_dev *dev)
+{
+	bool is_def = false;
+	char *end = NULL;
+	long id;
+	const char *vol_p;
+	const char *name_end;
+	size_t nlen;
+
+	memset(dev, 0, sizeof(*dev));
+	if (*p == '*') {
+		is_def = true;
+		++p;
+		while (*p == ' ' || *p == '\t')
+			++p;
+	}
+	if (*p < '0' || *p > '9')
+		return false;
+	id = strtol(p, &end, 10);
+	if (end == p || *end != '.' || id <= 0)
+		return false;
+	p = end + 1;
+	while (*p == ' ' || *p == '\t')
+		++p;
+
+	/*
+	 * 必须定位 "[vol:" 而非首个 '['，因为 HDMI/USB 声卡描述本身常含
+	 * 方括号硬件型号（例如 "[Radeon RX 470/480]"、"[Q240Z-75HZ]"）。
+	 */
+	vol_p = strstr(p, "[vol:");
+	name_end = vol_p ? vol_p : (p + strlen(p));
+	while (name_end > p &&
+	       (name_end[-1] == ' ' || name_end[-1] == '\t' ||
+		name_end[-1] == '\r'))
+		--name_end;
+	nlen = (size_t)(name_end - p);
+	if (nlen == 0)
+		return false;
+	if (nlen >= sizeof(dev->name))
+		nlen = sizeof(dev->name) - 1;
+	memcpy(dev->name, p, nlen);
+	dev->name[nlen] = '\0';
+	dev->id = (int)id;
+	dev->is_default = is_def;
+	dev->vol_pct = 100;
+
+	if (vol_p) {
+		const char *vp = vol_p + 5;
+		double vf;
+
+		while (*vp == ' ' || *vp == '\t')
+			++vp;
+		vf = g_ascii_strtod(vp, &end);
+		if (end > vp) {
+			int pct = (int)(vf * 100.0 + 0.5);
+
+			if (pct < 0)
+				pct = 0;
+			if (pct > 150)
+				pct = 150;
+			dev->vol_pct = pct;
+		}
+		dev->muted = strstr(vol_p, "MUTED") != NULL;
+	}
+	return true;
+}
+
+/*
+ * ms_sys_parse_wpctl_status - 解析 `wpctl status` 输出提取音频输出与麦克风节点
+ *
+ * 为何选用 wpctl 而非 pactl --format=json：PipeWire 1.6 上 pactl 对中文设备名
+ * 易输出非 ASCII 告警，且 wpctl 原生只列出物理 Sinks/Sources（自动过滤回环
+ * .monitor），并携带精确节点 ID、`*` 默认标、`[vol: x.xx]` 与 `[MUTED]`。
+ * 状态机严格限定在顶层 "Audio" 节内的 "Sinks:" / "Sources:" 子节，忽略 Video。
+ */
+int ms_sys_parse_wpctl_status(const char *txt, struct ms_audio_snapshot *out)
+{
+	enum { WP_SUB_NONE = 0, WP_SUB_SINKS, WP_SUB_SOURCES } sub;
+	bool in_audio = false;
+	bool saw_audio = false;
+	const char *line;
+
+	if (!txt || !out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	sub = WP_SUB_NONE;
+
+	line = txt;
+	while (*line) {
+		const char *nl = strchr(line, '\n');
+		size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+		char buf[512];
+		const char *p;
+
+		if (llen >= sizeof(buf))
+			llen = sizeof(buf) - 1;
+		memcpy(buf, line, llen);
+		buf[llen] = '\0';
+		line = nl ? (nl + 1) : (line + llen);
+
+		if (buf[0] >= 'A' && buf[0] <= 'Z') {
+			in_audio = strncmp(buf, "Audio", 5) == 0 &&
+				   (buf[5] == '\0' || buf[5] == ' ' ||
+				    buf[5] == '\r');
+			if (in_audio)
+				saw_audio = true;
+			sub = WP_SUB_NONE;
+			continue;
+		}
+		if (!in_audio)
+			continue;
+
+		p = skip_wpctl_tree_prefix(buf);
+		if (*p == '\0')
+			continue;
+		if (g_str_has_prefix(p, "Sinks:")) {
+			sub = WP_SUB_SINKS;
+			continue;
+		}
+		if (g_str_has_prefix(p, "Sources:")) {
+			sub = WP_SUB_SOURCES;
+			continue;
+		}
+		if (g_str_has_prefix(p, "Devices:") ||
+		    g_str_has_prefix(p, "Filters:") ||
+		    g_str_has_prefix(p, "Streams:")) {
+			sub = WP_SUB_NONE;
+			continue;
+		}
+
+		if (sub == WP_SUB_SINKS && out->sink_cnt < MS_MAX_AUDIO_DEVS) {
+			struct ms_audio_dev dev;
+
+			if (parse_wpctl_dev_line(p, &dev))
+				out->sinks[out->sink_cnt++] = dev;
+		} else if (sub == WP_SUB_SOURCES &&
+			   out->source_cnt < MS_MAX_AUDIO_DEVS) {
+			struct ms_audio_dev dev;
+
+			if (parse_wpctl_dev_line(p, &dev))
+				out->sources[out->source_cnt++] = dev;
+		}
+	}
+
+	out->available = saw_audio;
+	return saw_audio ? 0 : -ENOENT;
+}
+
+int ms_sys_probe_audio(struct ms_audio_snapshot *out)
+{
+	char *bin;
+	char *argv[3];
+	char *txt = NULL;
+	gint status = 0;
+	int ret = -ENOENT;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	bin = g_find_program_in_path("wpctl");
+	if (!bin)
+		return -ENOENT;
+	argv[0] = bin;
+	argv[1] = (char *)"status";
+	argv[2] = NULL;
+	if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+			 NULL, NULL, &txt, NULL, &status, NULL) && txt)
+		ret = ms_sys_parse_wpctl_status(txt, out);
+	g_free(txt);
+	g_free(bin);
+	return ret;
+}
+
+void ms_sys_set_audio_default_async(int node_id)
+{
+	char *bin;
+	char idbuf[24];
+	char *argv[4];
+
+	if (node_id <= 0)
+		return;
+	bin = g_find_program_in_path("wpctl");
+	if (!bin)
+		return;
+	snprintf(idbuf, sizeof(idbuf), "%d", node_id);
+	argv[0] = bin;
+	argv[1] = (char *)"set-default";
+	argv[2] = idbuf;
+	argv[3] = NULL;
+	spawn_detached_quiet(argv);
+	g_free(bin);
+}
+
+static void apply_wpctl_vol_sync(const char *target, int pct)
+{
+	char *bin = g_find_program_in_path("wpctl");
+	char vbuf[24];
+	char *argv[6];
+	gint st = 0;
+
+	if (!bin)
+		return;
+	snprintf(vbuf, sizeof(vbuf), "%d%%", pct);
+	argv[0] = bin;
+	argv[1] = (char *)"set-volume";
+	argv[2] = (char *)target;
+	argv[3] = vbuf;
+	argv[4] = (char *)"--limit=1.5";
+	argv[5] = NULL;
+	g_spawn_sync(NULL, argv, NULL,
+		     G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+		     NULL, NULL, NULL, NULL, &st, NULL);
+	g_free(bin);
+}
+
+/*
+ * audio_vol_worker_thread - PipeWire 音量/麦克风增益原子合并消费线程
+ *
+ * 与 ddc_worker_thread 同构：快速拖动滑块时连续覆写 g_sink/src_vol_target，
+ * 后台单线程只执行最新目标值的 `wpctl set-volume --limit=1.5`，防止进程风暴。
+ */
+static gpointer audio_vol_worker_thread(gpointer data)
+{
+	(void)data;
+	for (;;) {
+		int sv = g_atomic_int_exchange(&g_sink_vol_target, -1);
+		int mv = g_atomic_int_exchange(&g_src_vol_target, -1);
+
+		if (sv < 0 && mv < 0)
+			break;
+		if (sv >= 0)
+			apply_wpctl_vol_sync("@DEFAULT_AUDIO_SINK@", sv);
+		if (mv >= 0)
+			apply_wpctl_vol_sync("@DEFAULT_AUDIO_SOURCE@", mv);
+	}
+	g_atomic_int_set(&g_audio_vol_busy, 0);
+	/* 退出前复查一次防止主线程刚好写入新目标导致丢弃最后一次拖动 */
+	if ((g_atomic_int_get(&g_sink_vol_target) >= 0 ||
+	     g_atomic_int_get(&g_src_vol_target) >= 0) &&
+	    g_atomic_int_compare_and_exchange(&g_audio_vol_busy, 0, 1)) {
+		GThread *th = g_thread_new("ms-audio-vol",
+					   audio_vol_worker_thread, NULL);
+
+		g_thread_unref(th);
+	}
+	return NULL;
+}
+
+void ms_sys_set_audio_volume_async(bool is_source, int pct)
+{
+	if (pct < 0)
+		pct = 0;
+	if (pct > 150)
+		pct = 150;
+	if (is_source)
+		g_atomic_int_set(&g_src_vol_target, pct);
+	else
+		g_atomic_int_set(&g_sink_vol_target, pct);
+	if (g_atomic_int_compare_and_exchange(&g_audio_vol_busy, 0, 1)) {
+		GThread *th = g_thread_new("ms-audio-vol",
+					   audio_vol_worker_thread, NULL);
+
+		g_thread_unref(th);
+	}
+}
+
+void ms_sys_set_audio_mute_async(bool is_source, bool muted)
+{
+	char *bin = g_find_program_in_path("wpctl");
+	char *argv[5];
+
+	if (!bin)
+		return;
+	argv[0] = bin;
+	argv[1] = (char *)"set-mute";
+	argv[2] = (char *)(is_source ? "@DEFAULT_AUDIO_SOURCE@"
+				     : "@DEFAULT_AUDIO_SINK@");
+	argv[3] = (char *)(muted ? "1" : "0");
+	argv[4] = NULL;
+	spawn_detached_quiet(argv);
+	g_free(bin);
+}
+
+/* ---------- 6. 网络、蓝牙、主机信息与安全会话快捷控制 ---------- */
+
+/*
+ * ms_sys_parse_nmcli_status - 解析 nmcli 三路输出（设备/活跃连接/Wi-Fi 射频）
+ *
+ * 输入格式示例：
+ *   dev_txt:  "wlan0:wifi:connected\neth0:ethernet:connected"
+ *   conn_txt: "HomeWiFi:802-11-wireless:wlan0\nlo:loopback:lo"
+ *   radio_txt:"enabled"
+ */
+void ms_sys_parse_nmcli_status(const char *dev_txt, const char *conn_txt,
+			       const char *radio_txt,
+			       struct ms_sys_status *out)
+{
+	const char *p;
+
+	if (!out)
+		return;
+	out->has_wifi = false;
+	out->wifi_enabled = false;
+	out->net_summary[0] = '\0';
+
+	if (dev_txt) {
+		p = dev_txt;
+		while (*p) {
+			const char *nl = strchr(p, '\n');
+			size_t len = nl ? (size_t)(nl - p) : strlen(p);
+			char line[256];
+
+			if (len >= sizeof(line))
+				len = sizeof(line) - 1;
+			memcpy(line, p, len);
+			line[len] = '\0';
+			p = nl ? (nl + 1) : (p + len);
+			if (strstr(line, ":wifi:"))
+				out->has_wifi = true;
+		}
+	}
+
+	if (radio_txt) {
+		char tmp[32];
+
+		snprintf(tmp, sizeof(tmp), "%s", radio_txt);
+		g_strstrip(tmp);
+		out->wifi_enabled = g_ascii_strcasecmp(tmp, "enabled") == 0;
+	}
+
+	if (conn_txt) {
+		GString *sum = g_string_new(NULL);
+
+		p = conn_txt;
+		while (*p) {
+			const char *nl = strchr(p, '\n');
+			size_t len = nl ? (size_t)(nl - p) : strlen(p);
+			char line[256];
+			char *c1;
+			char *c2;
+
+			if (len >= sizeof(line))
+				len = sizeof(line) - 1;
+			memcpy(line, p, len);
+			line[len] = '\0';
+			p = nl ? (nl + 1) : (p + len);
+
+			c1 = strchr(line, ':');
+			if (!c1)
+				continue;
+			*c1 = '\0';
+			c2 = strchr(c1 + 1, ':');
+			if (!c2)
+				continue;
+			*c2 = '\0';
+			/* 跳过本地环回接口，避免误把 lo 当作外部联网状态 */
+			if (strcmp(c1 + 1, "loopback") == 0 ||
+			    strcmp(c2 + 1, "lo") == 0)
+				continue;
+			if (sum->len > 0)
+				g_string_append(sum, " · ");
+			g_string_append_printf(sum, "%s (%s)", line, c2 + 1);
+		}
+		if (sum->len > 0)
+			snprintf(out->net_summary, sizeof(out->net_summary),
+				 "%s", sum->str);
+		g_string_free(sum, TRUE);
+	}
+}
+
+void ms_sys_parse_bt_show(const char *txt, struct ms_sys_status *out)
+{
+	const char *p;
+	char alias[128] = "";
+
+	if (!out)
+		return;
+	out->bt_powered = false;
+	out->bt_summary[0] = '\0';
+	if (!txt || txt[0] == '\0')
+		return;
+
+	p = txt;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		char line[256];
+		char *s;
+
+		if (len >= sizeof(line))
+			len = sizeof(line) - 1;
+		memcpy(line, p, len);
+		line[len] = '\0';
+		p = nl ? (nl + 1) : (p + len);
+
+		s = g_strstrip(line);
+		if (g_str_has_prefix(s, "Powered:")) {
+			char *v = g_strstrip(s + 8);
+
+			out->bt_powered = g_ascii_strcasecmp(v, "yes") == 0;
+		} else if (g_str_has_prefix(s, "Alias:") && alias[0] == '\0') {
+			snprintf(alias, sizeof(alias), "%s",
+				 g_strstrip(s + 6));
+		} else if (g_str_has_prefix(s, "Name:") && alias[0] == '\0') {
+			snprintf(alias, sizeof(alias), "%s",
+				 g_strstrip(s + 5));
+		}
+	}
+	if (alias[0] != '\0')
+		snprintf(out->bt_summary, sizeof(out->bt_summary), "%s", alias);
+}
+
+static bool has_sys_bluetooth_adapter(void)
+{
+	GDir *d = g_dir_open("/sys/class/bluetooth", 0, NULL);
+	bool found = false;
+
+	if (!d)
+		return false;
+	if (g_dir_read_name(d) != NULL)
+		found = true;
+	g_dir_close(d);
+	return found;
+}
+
+static void read_os_and_hw_info(struct ms_sys_status *out)
+{
+	struct utsname uts;
+	char *txt = NULL;
+
+	if (uname(&uts) == 0)
+		snprintf(out->kernel, sizeof(out->kernel), "%s", uts.release);
+	if (gethostname(out->hostname, sizeof(out->hostname) - 1) == 0)
+		out->hostname[sizeof(out->hostname) - 1] = '\0';
+
+	if (g_file_get_contents("/etc/os-release", &txt, NULL, NULL) && txt) {
+		const char *p = strstr(txt, "PRETTY_NAME=");
+
+		if (p) {
+			const char *nl;
+			size_t len;
+
+			p += 12;
+			if (*p == '"')
+				++p;
+			nl = strpbrk(p, "\"\n");
+			len = nl ? (size_t)(nl - p) : strlen(p);
+			if (len >= sizeof(out->os_name))
+				len = sizeof(out->os_name) - 1;
+			memcpy(out->os_name, p, len);
+			out->os_name[len] = '\0';
+		}
+		g_free(txt);
+	}
+
+	txt = NULL;
+	if (g_file_get_contents(
+		    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+		    &txt, NULL, NULL) && txt) {
+		g_strstrip(txt);
+		snprintf(out->cpu_gov, sizeof(out->cpu_gov), "%s", txt);
+		g_free(txt);
+	}
+
+	txt = NULL;
+	if (g_file_get_contents("/proc/meminfo", &txt, NULL, NULL) && txt) {
+		unsigned long long total_kb = 0;
+		unsigned long long avail_kb = 0;
+		const char *p = txt;
+
+		while (*p) {
+			if (strncmp(p, "MemTotal:", 9) == 0)
+				sscanf(p + 9, "%llu", &total_kb);
+			else if (strncmp(p, "MemAvailable:", 13) == 0)
+				sscanf(p + 13, "%llu", &avail_kb);
+			p = strchr(p, '\n');
+			if (!p)
+				break;
+			++p;
+		}
+		if (total_kb > 0) {
+			unsigned long long used_kb =
+				total_kb > avail_kb ? (total_kb - avail_kb) : 0;
+
+			out->mem_total_gb = (double)total_kb / 1048576.0;
+			out->mem_used_gb = (double)used_kb / 1048576.0;
+		}
+		g_free(txt);
+	}
+}
+
+static void probe_timedate_info(struct ms_sys_status *out)
+{
+	char *bin = g_find_program_in_path("timedatectl");
+	char *argv[7];
+	char *txt = NULL;
+	gint st = 0;
+
+	if (!bin)
+		return;
+	argv[0] = bin;
+	argv[1] = (char *)"show";
+	argv[2] = (char *)"-p";
+	argv[3] = (char *)"Timezone";
+	argv[4] = (char *)"-p";
+	argv[5] = (char *)"NTPSynchronized";
+	argv[6] = NULL;
+	if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+			 NULL, NULL, &txt, NULL, &st, NULL) && txt) {
+		const char *p = txt;
+
+		while (*p) {
+			const char *nl = strchr(p, '\n');
+			size_t len = nl ? (size_t)(nl - p) : strlen(p);
+			char line[128];
+
+			if (len >= sizeof(line))
+				len = sizeof(line) - 1;
+			memcpy(line, p, len);
+			line[len] = '\0';
+			p = nl ? (nl + 1) : (p + len);
+			if (g_str_has_prefix(line, "Timezone="))
+				g_strlcpy(out->timezone, line + 9,
+					  sizeof(out->timezone));
+			else if (strcmp(line, "NTPSynchronized=yes") == 0)
+				out->ntp_synced = true;
+		}
+		g_free(txt);
+	}
+	g_free(bin);
+}
+
+void ms_sys_probe_status(struct ms_sys_status *out)
+{
+	char *nm;
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	read_os_and_hw_info(out);
+	probe_timedate_info(out);
+
+	nm = g_find_program_in_path("nmcli");
+	if (nm) {
+		char *dev_txt = NULL;
+		char *conn_txt = NULL;
+		char *rad_txt = NULL;
+		gint st = 0;
+		char *av_dev[] = { nm, (char *)"-t", (char *)"-f",
+				   (char *)"DEVICE,TYPE,STATE",
+				   (char *)"device", (char *)"status", NULL };
+		char *av_con[] = { nm, (char *)"-t", (char *)"-f",
+				   (char *)"NAME,TYPE,DEVICE",
+				   (char *)"connection", (char *)"show",
+				   (char *)"--active", NULL };
+		char *av_rad[] = { nm, (char *)"radio", (char *)"wifi", NULL };
+
+		g_spawn_sync(NULL, av_dev, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+			     NULL, NULL, &dev_txt, NULL, &st, NULL);
+		g_spawn_sync(NULL, av_con, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+			     NULL, NULL, &conn_txt, NULL, &st, NULL);
+		g_spawn_sync(NULL, av_rad, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+			     NULL, NULL, &rad_txt, NULL, &st, NULL);
+		ms_sys_parse_nmcli_status(dev_txt, conn_txt, rad_txt, out);
+		g_free(dev_txt);
+		g_free(conn_txt);
+		g_free(rad_txt);
+		g_free(nm);
+	}
+
+	/* 先检 sysfs 再调用 bluetoothctl，彻底规避无蓝牙主机交互式挂起 */
+	out->has_bt = has_sys_bluetooth_adapter();
+	if (out->has_bt) {
+		char *bt = g_find_program_in_path("bluetoothctl");
+
+		if (bt) {
+			char *txt = NULL;
+			gint st = 0;
+			char *av[] = { bt, (char *)"--timeout", (char *)"2",
+				       (char *)"show", NULL };
+
+			if (g_spawn_sync(NULL, av, NULL,
+					 G_SPAWN_STDERR_TO_DEV_NULL,
+					 NULL, NULL, &txt, NULL, &st, NULL) &&
+			    txt) {
+				ms_sys_parse_bt_show(txt, out);
+				g_free(txt);
+			}
+			g_free(bt);
+		}
+	}
+}
+
+void ms_sys_set_wifi_async(bool enabled)
+{
+	char *nm = g_find_program_in_path("nmcli");
+	char *argv[5];
+
+	if (!nm)
+		return;
+	argv[0] = nm;
+	argv[1] = (char *)"radio";
+	argv[2] = (char *)"wifi";
+	argv[3] = (char *)(enabled ? "on" : "off");
+	argv[4] = NULL;
+	spawn_detached_quiet(argv);
+	g_free(nm);
+}
+
+void ms_sys_set_bt_async(bool powered)
+{
+	char *bt;
+	char *argv[6];
+
+	if (!has_sys_bluetooth_adapter())
+		return;
+	bt = g_find_program_in_path("bluetoothctl");
+	if (!bt)
+		return;
+	argv[0] = bt;
+	argv[1] = (char *)"--timeout";
+	argv[2] = (char *)"2";
+	argv[3] = (char *)"power";
+	argv[4] = (char *)(powered ? "on" : "off");
+	argv[5] = NULL;
+	spawn_detached_quiet(argv);
+	g_free(bt);
+}
+
+void ms_sys_session_action_async(enum ms_sys_action act)
+{
+	if (act == MS_SYS_ACT_LOCK) {
+		char *bin = g_find_program_in_path("loginctl");
+		char *argv[3];
+
+		if (!bin)
+			return;
+		argv[0] = bin;
+		argv[1] = (char *)"lock-session";
+		argv[2] = NULL;
+		spawn_detached_quiet(argv);
+		g_free(bin);
+	} else if (act == MS_SYS_ACT_SUSPEND) {
+		char *bin = g_find_program_in_path("systemctl");
+		char *argv[3];
+
+		if (!bin)
+			return;
+		argv[0] = bin;
+		argv[1] = (char *)"suspend";
+		argv[2] = NULL;
+		spawn_detached_quiet(argv);
+		g_free(bin);
+	} else if (act == MS_SYS_ACT_RELOAD_NIRI) {
+		char *bin = g_find_program_in_path("niri");
+		char *argv[5];
+
+		if (!bin || !g_getenv("NIRI_SOCKET")) {
+			g_free(bin);
+			return;
+		}
+		argv[0] = bin;
+		argv[1] = (char *)"msg";
+		argv[2] = (char *)"action";
+		argv[3] = (char *)"load-config-file";
+		argv[4] = NULL;
+		spawn_detached_quiet(argv);
+		g_free(bin);
+	}
 }

@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * niri_ws.c - Niri 动态工作区自动命名与空洞紧缩引擎
+ *
+ * 核心策略（仿 macOS / Android 动态桌面体验）：
+ *   1. 始终保留 1..3 号具名基础工作区，从而保证 Niri 默认呈现 1..4 四个工作区。
+ *   2. 任意 >=4 号工作区被占用后自动向后延伸空尾；若 >=4 号中间清空且后方仍有
+ *      窗口，则自动把后方窗口前移填补空洞，并清除 >=4 号的历史持久化命名，
+ *      让 Niri 自动回收尾部多余空页。
+ * 运行形态：既可独立 `--niri-ws-daemon` 运行，也可作为后台线程嵌入
+ * `--shell-daemon`，通过 `niri msg --json event-stream` 事件驱动零轮询唤醒。
+ */
 #include <errno.h>
 #include <glib-unix.h>
 #include <glib.h>
@@ -14,6 +25,11 @@
 
 static volatile sig_atomic_t g_stop_ws_daemon;
 
+/*
+ * ms_niri_ws_target_count - 计算目标工作区总数：max(基础 4 页, 最末占用页 + 1)
+ *
+ * 示例：若 1、5 号页有窗口，则 last_occ=5，目标总数返回 6（保留 6 号空尾页）。
+ */
 int ms_niri_ws_target_count(const bool *occupied, int max_idx)
 {
 	int last_occ = 0;
@@ -263,6 +279,11 @@ static const char *find_matching_brace(const char *start)
 	return NULL;
 }
 
+/*
+ * compact_windows_from_ws - 将指定来源工作区的全部窗口无焦点迁移至前序空洞页
+ *
+ * 迁移时显式传入 `--focus false`，避免用户在当前工作区打字时焦点被意外抢走。
+ */
 static bool compact_windows_from_ws(const char *niri_bin, int from_ws_id,
 				    int to_idx)
 {
@@ -505,6 +526,14 @@ int ms_niri_ws_daemon_run(void)
 	return 0;
 }
 
+/*
+ * struct ms_niri_ws_worker - 进程内托管工作区守护线程句柄
+ * @thread:   后台读取 event-stream 的工作线程
+ * @lock:     保护 @child 子进程 PID，防止主线程 stop 与子线程 spawn 竞态
+ * @child:    当前存活的 `niri msg --json event-stream` 子进程 PID
+ * @stop:     原子停机标志，置 1 后由主线程向 @child 发 SIGTERM 打断阻塞读
+ * @niri_bin: 解析好的 niri 可执行文件绝对路径
+ */
 struct ms_niri_ws_worker {
 	GThread		*thread;
 	GMutex		lock;

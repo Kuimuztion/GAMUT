@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * default_apps.c - XDG 默认应用探测、mimeapps.list 持久化与 Portal 门户同步
+ *
+ * 关键机制：
+ *   - 覆盖 7 大桌面类别（浏览器/文本编辑器/图像/视频/音频/文档/文件管理器），
+ *     通过 GIO 与 ~/.config/mimeapps.list 同步全部关联 MIME 类型。
+ *   - 支持用户通过「其他」选取任意可执行文件或外部 .desktop：自动在用户目录生成
+ *     合规的 `material-shell-custom-*` 桌面项并安全转义空格与中文路径。
+ *   - 切换文件管理器时自动同步 ~/.config/xdg-desktop-portal/niri-portals.conf，
+ *     保证全系统文件选择框（GTK/KDE）与用户偏好一致。
+ */
 #include <ctype.h>
 #include <errno.h>
 #include <gio/gdesktopappinfo.h>
@@ -100,6 +111,7 @@ static const char *const doc_mimes[] = {
 static const char *const fm_probes[] = { "inode/directory", NULL };
 static const char *const fm_mimes[] = { "inode/directory", NULL };
 
+/* 单个分类的元数据、默认项探测 MIME 集与切换时全量写入的 MIME 集 */
 struct cat_spec {
 	struct ms_defapp_meta	meta;
 	const char *const	*probes;
@@ -292,6 +304,13 @@ static bool is_custom_for_cat(GDesktopAppInfo *dinfo, enum ms_defapp_cat cat)
 	return ok;
 }
 
+/*
+ * matches_category - 按 XDG Categories 与 MimeType 精准归类候选应用
+ *
+ * 排除常见误匹配：例如浏览器往往也声明支持 text/plain 或 image/png，文本编辑
+ * 器/IDE 常声明支持 inode/directory（用于“在编辑器中打开文件夹”），此处显式
+ * 过滤交叉类别，避免下拉列表混入不相关程序。
+ */
 static bool matches_category(GAppInfo *info, enum ms_defapp_cat cat)
 {
 	GDesktopAppInfo *dinfo;
@@ -572,6 +591,12 @@ static void scan_user_custom_apps_all(struct ms_defapp_list *lists,
 	g_free(dir);
 }
 
+/*
+ * build_visible_alias_map - 建立 "可执行路径\x1f应用名" -> 可见桌面项映射
+ *
+ * 部分应用同时安装主入口与 NoDisplay=true 的 URL/MIME 处理辅助 .desktop；
+ * 折叠到同名同可执行文件的可见项，可防止下拉框出现重复条目或丢失主图标。
+ */
 static GHashTable *build_visible_alias_map(GList *all)
 {
 	GHashTable *vis_map = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -722,6 +747,12 @@ static bool str_contains_ci(const char *hay, const char *needle)
 	return found;
 }
 
+/*
+ * sync_fm_dbus_service - 同步用户级 org.freedesktop.FileManager1 D-Bus 激活项
+ *
+ * 浏览器点击“在文件夹中显示”时常调用 FileManager1 接口而非直接 xdg-open；
+ * 切换 Dolphin/Nautilus 时写入用户级 .service 覆盖，切其他管理器则移除。
+ */
 static void sync_fm_dbus_service(const char *desktop_id, const char *exe)
 {
 	char *dir = g_build_filename(g_get_user_data_dir(),
@@ -894,6 +925,12 @@ static void derive_display_name(const char *path, char *buf, size_t cap)
 	g_free(base);
 }
 
+/*
+ * escape_desktop_exec_path - 按 freedesktop Desktop Entry 规范转义可执行路径
+ *
+ * 双引号包裹并转义 `\` `"` `` ` `` `$`，同时将 `%` 翻倍为 `%%` 防止被解析成
+ * 字段码，末尾追加 ` %U` 以兼容包含空格或中文字符的自定义程序/AppImage 路径。
+ */
 static char *escape_desktop_exec_path(const char *path)
 {
 	GString *s = g_string_new("\"");
@@ -1081,6 +1118,14 @@ static int create_custom_desktop(enum ms_defapp_cat cat, const char *file_path,
 	return ret;
 }
 
+/*
+ * ms_defapp_set_from_file - 将用户手选的可执行文件或 .desktop 绑定为默认应用
+ *
+ * 三路分派：
+ *   1. 若选中 .desktop：校验有效后复用已有同源项或复制导入到用户 applications；
+ *   2. 若选中普通可执行文件且已存在纯启动它的 .desktop：优先复用原桌面项；
+ *   3. 否则生成带 NoDisplay=true 与 X-MaterialShell-Custom 标记的专用桌面项。
+ */
 int ms_defapp_set_from_file(enum ms_defapp_cat cat, const char *file_path,
 			    char *out_id, size_t out_cap)
 {

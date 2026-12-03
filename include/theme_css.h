@@ -38,4 +38,18 @@ void ms_theme_css_apply(GtkCssProvider *provider,
  */
 GFileMonitor *ms_theme_watch_settings(void (*cb)(void *), void *user_data);
 
+/*
+ * ms_ui_monitor_logical_size - 查询当前或主显示器的逻辑分辨率（独立于缩放）
+ * @ref_win: 参考窗口（已映射到某个显示器时优先取该屏几何），可为 NULL
+ * @out_w:   输出逻辑宽度（像素），可为 NULL
+ * @out_h:   输出逻辑高度（像素），可为 NULL
+ *
+ * 用于主窗口、启动器、快捷抽屉与剪贴板大图灯箱在小屏（720p/1366x768）或
+ * 高 HiDPI 缩放下自适应尺寸，避免写死 1080p 像素导致弹窗溢出屏幕边界。
+ *
+ * 返回值: true 成功查询到有效逻辑尺寸；false 无显示器信息。
+ * 线程安全: 否（须在 GTK 主线程调用）。
+ */
+bool ms_ui_monitor_logical_size(GtkWidget *ref_win, int *out_w, int *out_h);
+
 #endif /* MATERIAL_SHELL_THEME_CSS_H */

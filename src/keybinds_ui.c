@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * keybinds_ui.c - 设置中心「快捷键」可视化管理页与全项目右上角非抢焦 Toast
+ *
+ * 核心交互：
+ *   1. ms_show_corner_toast() 提供全局统一通知气泡：在 Wayland Layer-Shell
+ *      OVERLAY 层展示且不抢焦点，按 notify_timeout_sec 自动消失；
+ *      非 Layer-Shell 环境自动降级调用 notify-send。
+ *   2. 快捷键页支持实时录键捕获（处理 Super/Meta/Ctrl/Alt/Shift 与滚轮事件）、
+ *      即刻查重告警、新增/编辑/删除与一键恢复默认，并热重载 Niri config.kdl。
+ */
 #include <errno.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
@@ -14,14 +24,15 @@
 #include "keybinds.h"
 #include "keybinds_ui.h"
 
-#define KB_TOAST_DEFAULT_MS	3000U
-#define KB_ENTRY_WIDTH		300
+#define KB_TOAST_DEFAULT_MS	3000U	/* 未配置时默认 Toast 停留时长(ms) */
+#define KB_ENTRY_WIDTH		300	/* 命令行输入框固定宽度（px） */
 #define KB_ALL_MODS		(GDK_SUPER_MASK | GDK_META_MASK | \
 				 GDK_CONTROL_MASK | GDK_ALT_MASK | \
-				 GDK_SHIFT_MASK)
+				 GDK_SHIFT_MASK) /* 参与录制的全部修饰位 */
 
 /* ---------- 1. 右上角非抢焦 Material 3 通知弹窗 ---------- */
 
+/* 全局单实例通知气泡句柄与定时销毁源（新通知到来时先替换旧通知防堆叠） */
 static GtkWidget *g_active_toast;
 static guint g_toast_timer;
 
@@ -203,6 +214,13 @@ void ms_show_corner_toast(GtkWindow *owner, const struct ms_config *cfg,
 
 /* ---------- 2. 快捷键页面状态与按键录制转换 ---------- */
 
+/*
+ * struct kb_portal_ctx - XDG Desktop Portal FileChooser 单次请求订阅上下文
+ * @bus:      Session Bus 强引用
+ * @sub_id:   portal Request::Response 信号订阅 ID（销毁或完成时退订）
+ * @req_path: 预先推算的请求对象路径，用于发调用前防竞态先订阅
+ * @row_idx:  目标回填行号（-1 表示新增卡片，>=0 表示已有快捷键行）
+ */
 struct kb_portal_ctx {
 	GDBusConnection	*bus;
 	guint		sub_id;
@@ -215,6 +233,17 @@ struct kb_pick_req {
 	ssize_t			row_idx;
 };
 
+/*
+ * struct kb_ui_state - 快捷键管理页主状态机
+ * @refcnt:          原子引用计数，覆盖异步对话框与 Portal D-Bus 回调生命周期
+ * @rebuilding:      重建列表期间置 true，抑制失焦信号误触发写盘
+ * @kdl_mtime_*:     config.kdl 磁盘快照指纹，切页无外部修改时跳过全量重建
+ * @recording:       是否处于录键态；rec_idx == -1 为新增槽，-2 为空闲
+ * @rec_held_mods:   当前仍按住的修饰键掩码
+ * @rec_peak_mods:   本轮按键和弦曾经按下的最大修饰键并集
+ * @rec_mod_kvs:     各修饰槽最后按下的具体 keyval（0:Mod 1:Ctrl 2:Alt 3:Shift）
+ * @rec_chord_dirty: 本轮是否按过修饰键，用于抬起时判定纯修饰键和弦提交
+ */
 struct kb_ui_state {
 	gint			refcnt;
 	bool			destroyed;
@@ -347,6 +376,12 @@ static bool is_bare_modifier_key(guint kv)
 	}
 }
 
+/*
+ * map_shifted_symbol - 将 Shift 产生的上档符号 keyval 还原为物理基准键名
+ *
+ * 例：按下 Mod+Shift+1 时 GDK 上报 GDK_KEY_exclam（!），而 Niri KDL 要求
+ * 写成 Mod+Shift+1；同理 ISO_Left_Tab 还原为 Tab，确保组合键规范且可复现。
+ */
 static const char *map_shifted_symbol(guint kv)
 {
 	switch (kv) {
@@ -648,6 +683,12 @@ static void commit_recorded_combo(struct kb_ui_state *st, const char *combo)
 	}
 }
 
+/*
+ * build_mod_chord_combo - 将纯修饰键和弦（如 Mod+Shift）规范化为 Niri 键串
+ *
+ * 从峰值修饰掩码 rec_peak_mods 中选定一个尾键 main_kv，其余修饰位转为前缀；
+ * 当包含 Mod 且至少 2 个修饰键时优先让非 Mod 键作尾键，防止生成 Shift+Super。
+ */
 static bool build_mod_chord_combo(const struct kb_ui_state *st,
 				  char *out, size_t cap)
 {
@@ -680,6 +721,14 @@ static bool build_mod_chord_combo(const struct kb_ui_state *st,
 	return format_gdk_combo(main_kv, prefix, out, cap);
 }
 
+/*
+ * on_win_key_capture - 宿主窗口捕获阶段录键回调
+ *
+ * 状态机规则：
+ *   - 裸修饰键按下：记录 held/peak 掩码并实时刷新胶囊为 "Mod+…" 预览；
+ *   - 无修饰键按 Esc：取消本次录制并还原旧文本；
+ *   - 其余普通键按下：合并当前修饰掩码格式化并立即查重提交。
+ */
 static gboolean on_win_key_capture(GtkEventControllerKey *ctrl, guint keyval,
 				   guint keycode, GdkModifierType state,
 				   gpointer data)
@@ -952,6 +1001,13 @@ static char *make_kb_req_path(GDBusConnection *bus, const char *token)
 	return path;
 }
 
+/*
+ * open_target_file_picker - 经 XDG Desktop Portal 拉起系统默认文件选择器
+ *
+ * 遵循 Portal Request 防竞态规范：先根据本连接唯一名与自增 token 拼出预期
+ * 对象路径并订阅 Response 信号，再异步调用 OpenFile；若服务端返回不同句柄
+ * 则重订阅，若 Portal 不可用则无缝回退到 GTK4 原生 GtkFileDialog。
+ */
 static void open_target_file_picker(struct kb_ui_state *st, ssize_t row_idx)
 {
 	GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
@@ -1610,6 +1666,12 @@ GtkWidget *ms_keybinds_ui_create(GtkWindow *parent_win,
 	return scr;
 }
 
+/*
+ * ms_keybinds_ui_on_enter - 切入快捷键页时按磁盘指纹增量同步 Niri 配置
+ *
+ * 仅当 config.kdl 的 (mtime_sec, mtime_nsec, size) 相对上次加载发生变化时
+ * 才重新解析并重建行控件，切页零额外磁盘解析与 GTK 构树开销。
+ */
 void ms_keybinds_ui_on_enter(GtkWidget *page)
 {
 	struct kb_ui_state *st;

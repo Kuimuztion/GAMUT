@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * app.c - Material Shell GTK4 设置中心主窗口框架、9 大导航页调度与实时同步总线
+ *
+ * 架构与响应优化：
+ *   - 左侧 Material 3 Navigation Rail 托管 9 大功能页（外观与壁纸/顶栏与任务栏/
+ *     尺寸与圆角/磨砂与配色/应用图标/系统/默认应用/快捷键/开发与调试），启动时
+ *     仅构建首个目标页，其余页面经低优先级 idle 分步预建或点击懒建实现秒开。
+ *   - 统一防抖同步管线（CSS 120ms / 布局 260ms）：任意滑块或开关变更即时刷新
+ *     实时预览画布与窗口配色，防抖后一次性落盘并热重载 Waybar / Niri / 守护。
+ *   - 通过 last_self_save_us 过滤自身保存引发的配置变化通知防回环。
+ */
 #include <errno.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gtk/gtk.h>
@@ -19,60 +30,14 @@
 #include "sys_ctrl.h"
 #include "sys_ui.h"
 #include "theme_css.h"
-#include "thumbs.h"
+#include "wall_lib.h"
+#include "wall_ui.h"
 
-#define MS_DEBOUNCE_CSS_MS	120
-#define MS_DEBOUNCE_LAYOUT_MS	260
-#define MS_MAX_SLIDERS		24
-#define MS_MAX_SWITCHES		24
-#define MS_MAX_WALL_CARDS	48
-#define MS_WALL_WORKERS		2
-#define MS_WALL_THUMB_W		288
-#define MS_WALL_THUMB_H		162
-#define MS_NAV_COUNT		9
-
-/* 16:9 高度随宽度等比自适应布局回调（杜绝窗口放大时壁纸卡片拉扁） */
-static GtkSizeRequestMode ms_ratio_get_mode(GtkWidget *widget)
-{
-	(void)widget;
-	return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
-}
-
-static void ms_ratio_measure(GtkWidget *widget, GtkOrientation orient,
-			     int for_size, int *min, int *nat,
-			     int *min_bl, int *nat_bl)
-{
-	(void)widget;
-	*min_bl = -1;
-	*nat_bl = -1;
-	if (orient == GTK_ORIENTATION_HORIZONTAL) {
-		*min = 146;
-		*nat = 220;
-		return;
-	}
-	if (for_size > 0) {
-		int h = (for_size * 9 + 8) / 16;
-
-		if (h < 82)
-			h = 82;
-		if (h > 280)
-			h = 280;
-		*min = h;
-		*nat = h;
-	} else {
-		*min = 82;
-		*nat = 124;
-	}
-}
-
-static void ms_ratio_allocate(GtkWidget *widget, int width, int height,
-			      int baseline)
-{
-	GtkWidget *child = gtk_widget_get_first_child(widget);
-
-	if (child && gtk_widget_should_layout(child))
-		gtk_widget_allocate(child, width, height, baseline, NULL);
-}
+#define MS_DEBOUNCE_CSS_MS	120	/* 仅配色/CSS 变更的轻防抖时长（ms） */
+#define MS_DEBOUNCE_LAYOUT_MS	260	/* 涉及顶栏重启的布局变更防抖（ms） */
+#define MS_MAX_SLIDERS		24	/* 通用绑定表最大滑块槽位数 */
+#define MS_MAX_SWITCHES		24	/* 通用绑定表最大开关槽位数 */
+#define MS_NAV_COUNT		9	/* 左侧导航栏固定页签总数 */
 
 enum ms_val_unit {
 	MS_UNIT_PX	= 0,
@@ -88,6 +53,7 @@ enum ms_tile_pos {
 	MS_TILE_BOT	= 3,
 };
 
+/* 通用滑块与配置字段双向绑定项（支持 int 或 double 指针及显示单位格式化） */
 struct ms_slider_bind {
 	GtkWidget		*scale;
 	GtkWidget		*val_label;
@@ -97,37 +63,18 @@ struct ms_slider_bind {
 	bool			needs_restart;
 };
 
+/* 通用开关与 cfg.module_flags 指定位掩码的双向绑定项 */
 struct ms_switch_bind {
 	GtkWidget	*sw;
 	unsigned int	bit;
 	bool		needs_restart;
 };
 
-struct ms_wall_card {
-	GtkWidget	*btn;
-	GtkWidget	*pic;
-	char		path[MS_PATH_MAX];
-};
-
-struct wall_batch_ctx {
-	gint			refcnt;
-	gint			cancelled;
-	gint			next_idx;
-	gint			remaining;
-	int			total;
-	struct ms_app_state	*st;
-	char			**paths;
-};
-
-struct wall_thumb_res {
-	struct wall_batch_ctx	*ctx;
-	int			idx;
-	GdkPixbuf		*pb;
-};
-
+/* 设置中心窗口总控状态（仅 GTK 主线程访问，窗口销毁时统一取消全部定时源） */
 struct ms_app_state {
 	GtkWidget		*win;
 	GtkCssProvider		*css;
+	GFileMonitor		*cfg_mon;
 	GtkWidget		*stack;
 	GtkWidget		*nav_btns[MS_NAV_COUNT];
 	GtkWidget		*page_slots[MS_NAV_COUNT];
@@ -140,8 +87,7 @@ struct ms_app_state {
 	GtkWidget		*dock_mode_btns[3];
 	GtkWidget		*font_dd;
 	GtkWidget		*font_entry;
-	GtkWidget		*wall_label;
-	GtkWidget		*wall_flow;
+	GtkWidget		*wall_page;
 	GtkWidget		*status_label;
 	GtkWidget		*rail_pill;
 	GtkWidget		*launch_btn;
@@ -157,10 +103,6 @@ struct ms_app_state {
 	int			slider_cnt;
 	struct ms_switch_bind	switches[MS_MAX_SWITCHES];
 	int			switch_cnt;
-	struct ms_wall_card	wall_cards[MS_MAX_WALL_CARDS];
-	int			wall_cnt;
-	struct wall_batch_ctx	*wall_ctx;
-	bool			wall_load_started;
 	struct ms_config	cfg;
 	struct ms_palette	pal;
 	guint			sync_source;
@@ -168,6 +110,11 @@ struct ms_app_state {
 	guint			prebuild_idle_id;
 	int			prebuild_next;
 	guint			lang_idle_id;
+	guint			local_rot_id;
+	bool			local_rot_on;
+	int			local_rot_min;
+	guint			ext_reload_id;
+	gint64			last_self_save_us;
 	bool			pending_restart;
 	bool			syncing_ui;
 };
@@ -264,25 +211,16 @@ static void set_seg_active(GtkWidget **btns, int count, int active)
 	}
 }
 
-static void refresh_wall_card_active(struct ms_app_state *st)
-{
-	int i;
-
-	for (i = 0; i < st->wall_cnt; ++i) {
-		bool eq = strcmp(st->wall_cards[i].path,
-				 st->cfg.wallpaper) == 0;
-
-		if (eq)
-			gtk_widget_add_css_class(st->wall_cards[i].btn,
-						 "active");
-		else
-			gtk_widget_remove_css_class(st->wall_cards[i].btn,
-						    "active");
-	}
-}
+static void sync_local_wall_timer(struct ms_app_state *st);
 
 /* ---------- 1. 实时防抖渲染与控件同步 ---------- */
 
+/*
+ * on_debounced_apply - 防抖期满后的统一落盘、配置渲染与壳层热重载入口
+ *
+ * 记录 last_self_save_us 供文件监视器忽略自身写盘事件；Niri 会话下同步部署
+ * ~/.config/waybar 与 ~/.config/niri/material-shell.kdl，非 Niri 仅同步色板。
+ */
 static gboolean on_debounced_apply(gpointer data)
 {
 	struct ms_app_state *st = data;
@@ -294,7 +232,9 @@ static gboolean on_debounced_apply(gpointer data)
 	st->sync_source = 0;
 	st->pending_restart = false;
 
+	st->last_self_save_us = g_get_monotonic_time();
 	ms_config_save(&st->cfg);
+	sync_local_wall_timer(st);
 	ret = ms_render_apply(&st->cfg, &st->pal);
 	if (ret == 0 && in_niri)
 		ret = ms_render_deploy_user(&st->cfg, &st->pal);
@@ -319,6 +259,12 @@ static gboolean on_debounced_apply(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * schedule_apply - 立即刷新本窗口预览与 CSS，并合并后续磁盘写入与顶栏重载
+ *
+ * 仅改配色/透明度时采用 120ms 轻防抖；涉及高度/位置等结构性变更则置位
+ * pending_restart 并延长至 260ms，避免拖动滑块期间反复重启 Waybar。
+ */
 static void schedule_apply(struct ms_app_state *st, bool needs_restart)
 {
 	guint delay;
@@ -363,7 +309,6 @@ static void format_slider_val(const struct ms_slider_bind *b)
 static void sync_widgets_from_cfg(struct ms_app_state *st)
 {
 	int i;
-	char *base;
 	bool matched = false;
 
 	st->syncing_ui = true;
@@ -388,15 +333,6 @@ static void sync_widgets_from_cfg(struct ms_app_state *st)
 		gtk_editable_set_text(GTK_EDITABLE(st->font_entry),
 				      st->cfg.font_family);
 
-	if (st->wall_label) {
-		base = st->cfg.wallpaper[0] != '\0' ?
-		       g_path_get_basename(st->cfg.wallpaper) :
-		       g_strdup(ms_tr("未选择（使用默认 Material 种子色）",
-				      "None (default Material seed)"));
-		gtk_label_set_text(GTK_LABEL(st->wall_label), base);
-		g_free(base);
-	}
-
 	for (i = 0; i < st->slider_cnt; ++i) {
 		struct ms_slider_bind *b = &st->sliders[i];
 		double v = b->int_ptr ? (double)(*b->int_ptr) : *b->dbl_ptr;
@@ -412,7 +348,8 @@ static void sync_widgets_from_cfg(struct ms_app_state *st)
 		gtk_switch_set_active(GTK_SWITCH(sw->sw), active);
 	}
 
-	refresh_wall_card_active(st);
+	if (st->wall_page)
+		ms_wall_ui_sync(st->wall_page);
 	if (st->sys_page)
 		ms_sys_ui_sync(st->sys_page);
 	st->syncing_ui = false;
@@ -421,7 +358,6 @@ static void sync_widgets_from_cfg(struct ms_app_state *st)
 /* ---------- 2. 导航与控件回调 ---------- */
 
 static void ensure_page_built(struct ms_app_state *st, int idx);
-static void start_wall_gallery_load(struct ms_app_state *st);
 
 static void on_nav_clicked(GtkButton *btn, gpointer data)
 {
@@ -432,13 +368,13 @@ static void on_nav_clicked(GtkButton *btn, gpointer data)
 		return;
 	if (st->active_idx == 7 && idx != 7 && st->kb_page)
 		ms_keybinds_ui_on_leave(st->kb_page);
+	if (idx == 0 && st->active_idx == 0 && st->wall_page)
+		ms_wall_ui_show_home(st->wall_page);
 	st->active_idx = idx;
 	ensure_page_built(st, idx);
 	gtk_stack_set_visible_child_name(GTK_STACK(st->stack), nav_ids[idx]);
 	set_seg_active(st->nav_btns, MS_NAV_COUNT, idx);
-	if (idx == 0 && !st->wall_load_started)
-		start_wall_gallery_load(st);
-	else if (idx == 4 && st->icon_page)
+	if (idx == 4 && st->icon_page)
 		ms_icon_ui_on_enter(st->icon_page);
 	else if (idx == 5 && st->sys_page)
 		ms_sys_ui_on_enter(st->sys_page);
@@ -587,377 +523,102 @@ static void on_font_entry_activate(GtkEntry *entry, gpointer data)
 	schedule_apply(st, false);
 }
 
-/* ---------- 3. 壁纸采样、直接更换桌面壁纸与壁纸图库 ---------- */
+/* ---------- 3. 壁纸轮换回退定时器与后台配置同步 ---------- */
 
-static void apply_wallpaper_choice(struct ms_app_state *st, const char *path,
-				   bool also_set_desktop)
-{
-	struct ms_rgb seeds[MS_SEED_COUNT];
-	double luma = st->cfg.wall_luma;
-	int wret = 0;
-
-	if (ms_palette_sample_image(path, seeds, &luma) != 0) {
-		set_status(st, "壁纸采样失败，保留现有配色");
-		return;
-	}
-	snprintf(st->cfg.wallpaper, sizeof(st->cfg.wallpaper), "%s", path);
-	memcpy(st->cfg.seeds, seeds, sizeof(seeds));
-	st->cfg.wall_luma = luma;
-
-	if (also_set_desktop)
-		wret = ms_wallpaper_apply_desktop(path);
-
-	sync_widgets_from_cfg(st);
-	schedule_apply(st, false);
-	if (also_set_desktop && wret == 0)
-		set_status(st, "已更换桌面壁纸并同步动态 Material 3 配色");
-	else if (also_set_desktop)
-		set_status(st, "已采样配色（桌面壁纸工具不可用）");
-	else
-		set_status(st, "已按壁纸重新采样动态 Material 3 配色");
-}
-
-static void on_wall_card_clicked(GtkButton *btn, gpointer data)
+static gboolean on_local_wall_rotate(gpointer data)
 {
 	struct ms_app_state *st = data;
-	const char *path = g_object_get_data(G_OBJECT(btn), "wall-path");
-	bool set_desk = (st->cfg.module_flags & MS_MOD_APPLY_WALL) != 0;
 
-	if (path)
-		apply_wallpaper_choice(st, path, set_desk);
-}
-
-static void on_apply_desktop_wall(GtkButton *btn, gpointer data)
-{
-	struct ms_app_state *st = data;
-	int ret;
-
-	(void)btn;
-	if (st->cfg.wallpaper[0] == '\0') {
-		set_status(st, "请先选择一张壁纸");
-		return;
-	}
-	ret = ms_wallpaper_apply_desktop(st->cfg.wallpaper);
-	set_status(st, ret == 0 ? "已将当前图片设为桌面壁纸" :
-				  "设置桌面壁纸失败（缺少壁纸后端）");
-}
-
-static void on_wallpaper_chosen(GObject *src, GAsyncResult *res, gpointer data)
-{
-	struct ms_app_state *st = data;
-	GError *err = NULL;
-	GFile *file;
-	char *path;
-	bool set_desk = (st->cfg.module_flags & MS_MOD_APPLY_WALL) != 0;
-
-	file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, &err);
-	g_object_unref(src);
-	if (!file) {
-		g_clear_error(&err);
-		return;
-	}
-	path = g_file_get_path(file);
-	g_object_unref(file);
-	if (path) {
-		apply_wallpaper_choice(st, path, set_desk);
-		g_free(path);
-	}
-}
-
-static void on_pick_wallpaper(GtkButton *btn, gpointer data)
-{
-	struct ms_app_state *st = data;
-	GtkFileDialog *fd = gtk_file_dialog_new();
-	GtkFileFilter *flt = gtk_file_filter_new();
-	GListStore *store = g_list_store_new(GTK_TYPE_FILE_FILTER);
-	char *wall_dir;
-
-	(void)btn;
-	gtk_file_filter_set_name(flt, "壁纸图片");
-	gtk_file_filter_add_suffix(flt, "png");
-	gtk_file_filter_add_suffix(flt, "jpg");
-	gtk_file_filter_add_suffix(flt, "jpeg");
-	gtk_file_filter_add_suffix(flt, "webp");
-	gtk_file_filter_add_suffix(flt, "bmp");
-	g_list_store_append(store, flt);
-
-	gtk_file_dialog_set_title(fd, "选择壁纸（支持同步更换桌面壁纸）");
-	gtk_file_dialog_set_filters(fd, G_LIST_MODEL(store));
-
-	wall_dir = g_build_filename(g_get_home_dir(), "Pictures", "Wallpapers",
-				    NULL);
-	if (g_file_test(wall_dir, G_FILE_TEST_IS_DIR)) {
-		GFile *init_dir = g_file_new_for_path(wall_dir);
-
-		gtk_file_dialog_set_initial_folder(fd, init_dir);
-		g_object_unref(init_dir);
-	}
-	g_free(wall_dir);
-
-	gtk_file_dialog_open(fd, GTK_WINDOW(st->win), NULL,
-			     on_wallpaper_chosen, st);
-	g_object_unref(store);
-	g_object_unref(flt);
-}
-
-static void on_sync_plasma(GtkButton *btn, gpointer data)
-{
-	struct ms_app_state *st = data;
-	char path[MS_PATH_MAX];
-
-	(void)btn;
-	if (ms_detect_plasma_wallpaper(path, sizeof(path)) != 0) {
-		set_status(st, "未检测到 KDE Plasma 当前壁纸");
-		return;
-	}
-	apply_wallpaper_choice(st, path, false);
-}
-
-static bool has_image_ext(const char *name)
-{
-	char *low = g_ascii_strdown(name, -1);
-	bool ok = g_str_has_suffix(low, ".jpg") ||
-		  g_str_has_suffix(low, ".jpeg") ||
-		  g_str_has_suffix(low, ".png") ||
-		  g_str_has_suffix(low, ".webp");
-
-	g_free(low);
-	return ok;
-}
-
-static void scan_wall_dir(GPtrArray *list, const char *dir, int depth)
-{
-	GDir *d;
-	const char *name;
-
-	if (depth > 1 || list->len >= MS_MAX_WALL_CARDS)
-		return;
-	d = g_dir_open(dir, 0, NULL);
-	if (!d)
-		return;
-	while ((name = g_dir_read_name(d)) && list->len < MS_MAX_WALL_CARDS) {
-		char *full;
-
-		if (name[0] == '.')
-			continue;
-		full = g_build_filename(dir, name, NULL);
-		if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-			scan_wall_dir(list, full, depth + 1);
-			g_free(full);
-		} else if (has_image_ext(name)) {
-			g_ptr_array_add(list, full);
-		} else {
-			g_free(full);
-		}
-	}
-	g_dir_close(d);
-}
-
-static void wall_batch_unref(struct wall_batch_ctx *ctx)
-{
-	int i;
-
-	if (!ctx || !g_atomic_int_dec_and_test(&ctx->refcnt))
-		return;
-	if (ctx->paths) {
-		for (i = 0; i < ctx->total; ++i)
-			g_free(ctx->paths[i]);
-		g_free(ctx->paths);
-	}
-	g_free(ctx);
-}
-
-static gint cmp_str_ptr(gconstpointer a, gconstpointer b)
-{
-	const char *sa = *(const char *const *)a;
-	const char *sb = *(const char *const *)b;
-
-	return g_ascii_strcasecmp(sa, sb);
-}
-
-static gboolean on_wall_thumb_ready(gpointer data)
-{
-	struct wall_thumb_res *res = data;
-	struct ms_app_state *st = res->ctx->st;
-
-	if (!g_atomic_int_get(&res->ctx->cancelled) && st &&
-	    res->idx >= 0 && res->idx < st->wall_cnt && res->pb) {
-		GdkTexture *tex;
-
-		G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-		tex = gdk_texture_new_for_pixbuf(res->pb);
-		G_GNUC_END_IGNORE_DEPRECATIONS
-		gtk_picture_set_paintable(
-			GTK_PICTURE(st->wall_cards[res->idx].pic),
-			GDK_PAINTABLE(tex));
-		g_object_unref(tex);
-	}
-	if (res->pb)
-		g_object_unref(res->pb);
-	if (g_atomic_int_dec_and_test(&res->ctx->remaining))
-		ms_trim_heap();
-	wall_batch_unref(res->ctx);
-	g_free(res);
-	return G_SOURCE_REMOVE;
-}
-
-static gpointer wall_thumb_worker(gpointer data)
-{
-	struct wall_batch_ctx *ctx = data;
-
-	while (!g_atomic_int_get(&ctx->cancelled)) {
-		int idx = g_atomic_int_add(&ctx->next_idx, 1);
-		GdkPixbuf *pb;
-		struct wall_thumb_res *res;
-
-		if (idx >= ctx->total)
-			break;
-		pb = ms_thumb_load_cached(ctx->paths[idx], MS_WALL_THUMB_W,
-					  MS_WALL_THUMB_H, false);
-		if (!pb) {
-			if (g_atomic_int_dec_and_test(&ctx->remaining))
-				ms_trim_heap();
-			continue;
-		}
-		if (g_atomic_int_get(&ctx->cancelled)) {
-			g_object_unref(pb);
-			break;
-		}
-		res = g_new0(struct wall_thumb_res, 1);
-		g_atomic_int_inc(&ctx->refcnt);
-		res->ctx = ctx;
-		res->idx = idx;
-		res->pb = pb;
-		g_idle_add(on_wall_thumb_ready, res);
-	}
-	wall_batch_unref(ctx);
-	return NULL;
-}
-
-static void add_wall_placeholder_card(struct ms_app_state *st, const char *path)
-{
-	GtkWidget *frame;
-	GtkWidget *pic;
-	GtkWidget *lbl;
-	GtkWidget *vbox;
-	GtkWidget *btn;
-	char *base;
-	struct ms_wall_card *card;
-
-	if (st->wall_cnt >= MS_MAX_WALL_CARDS)
-		return;
-	frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-	gtk_widget_set_layout_manager(
-		frame, gtk_custom_layout_new(ms_ratio_get_mode,
-					     ms_ratio_measure,
-					     ms_ratio_allocate));
-	gtk_widget_set_overflow(frame, GTK_OVERFLOW_HIDDEN);
-	gtk_widget_set_hexpand(frame, TRUE);
-	gtk_widget_add_css_class(frame, "ms-wall-thumb");
-
-	pic = gtk_picture_new();
-	gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_COVER);
-	gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
-	gtk_box_append(GTK_BOX(frame), pic);
-
-	base = g_path_get_basename(path);
-	lbl = gtk_label_new(base);
-	gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
-	gtk_label_set_max_width_chars(GTK_LABEL(lbl), 18);
-	gtk_widget_add_css_class(lbl, "ms-wall-name");
-	g_free(base);
-
-	vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-	gtk_box_append(GTK_BOX(vbox), frame);
-	gtk_box_append(GTK_BOX(vbox), lbl);
-
-	btn = gtk_button_new();
-	gtk_button_set_child(GTK_BUTTON(btn), vbox);
-	gtk_widget_add_css_class(btn, "ms-wall-card");
-	gtk_widget_set_valign(btn, GTK_ALIGN_START);
-	set_pointer(btn);
-
-	card = &st->wall_cards[st->wall_cnt++];
-	card->btn = btn;
-	card->pic = pic;
-	snprintf(card->path, sizeof(card->path), "%s", path);
-	g_object_set_data(G_OBJECT(btn), "wall-path", card->path);
-	g_signal_connect(btn, "clicked",
-			 G_CALLBACK(on_wall_card_clicked), st);
-	gtk_flow_box_append(GTK_FLOW_BOX(st->wall_flow), btn);
-}
-
-static gboolean on_wall_scan_done(gpointer data)
-{
-	struct wall_batch_ctx *ctx = data;
-	struct ms_app_state *st = ctx->st;
-	int workers;
-	int i;
-
-	if (g_atomic_int_get(&ctx->cancelled) || !st ||
-	    !st->wall_flow || ctx->total <= 0) {
-		wall_batch_unref(ctx);
+	if (!st->win || !st->cfg.wall_auto_rotate) {
+		st->local_rot_id = 0;
+		st->local_rot_on = false;
 		return G_SOURCE_REMOVE;
 	}
-	for (i = 0; i < ctx->total; ++i)
-		add_wall_placeholder_card(st, ctx->paths[i]);
-	refresh_wall_card_active(st);
+	/* 若统一壳层守护存活，则由其接管后台轮换，此处不重复触发 */
+	if (ms_shell_daemon_is_running())
+		return G_SOURCE_CONTINUE;
 
-	ctx->remaining = ctx->total;
-	workers = ctx->total < MS_WALL_WORKERS ? ctx->total : MS_WALL_WORKERS;
-	for (i = 0; i < workers; ++i) {
-		GThread *th;
-
-		g_atomic_int_inc(&ctx->refcnt);
-		th = g_thread_new("ms-wall-thumb", wall_thumb_worker, ctx);
-		g_thread_unref(th);
+	st->last_self_save_us = g_get_monotonic_time();
+	if (ms_wall_rotate_once(&st->cfg, &st->pal, true) == 0) {
+		ms_theme_css_apply(st->css, &st->pal, st->cfg.font_family);
+		ms_preview_update(st->preview, &st->cfg, &st->pal);
+		sync_widgets_from_cfg(st);
+		set_status(st, ms_tr(
+			"已按计划随机更换壁纸并同步 Material 3 配色",
+			"Auto-rotated wallpaper with Material 3 theme"));
 	}
-	wall_batch_unref(ctx);
+	return G_SOURCE_CONTINUE;
+}
+
+static void sync_local_wall_timer(struct ms_app_state *st)
+{
+	int mins = ms_wall_rotate_minutes_valid(st->cfg.wall_rotate_min);
+	bool want = st->cfg.wall_auto_rotate;
+
+	if (want == st->local_rot_on && mins == st->local_rot_min &&
+	    (!want || st->local_rot_id != 0))
+		return;
+	if (st->local_rot_id != 0) {
+		g_source_remove(st->local_rot_id);
+		st->local_rot_id = 0;
+	}
+	st->local_rot_on = want;
+	st->local_rot_min = mins;
+	if (want && st->win)
+		st->local_rot_id = g_timeout_add_seconds(
+			(guint)(mins * 60), on_local_wall_rotate, st);
+}
+
+/*
+ * on_ext_cfg_reload_cb - 响应外部进程修改 settings.ini 的配置同步回调
+ *
+ * 例如后台 --shell-daemon 定时自动轮换壁纸后会改写 settings.ini；此处借助
+ * 600ms 自写屏蔽窗口（last_self_save_us）过滤本窗口自身保存产生的回环事件。
+ */
+static gboolean on_ext_cfg_reload_cb(gpointer data)
+{
+	struct ms_app_state *st = data;
+
+	st->ext_reload_id = 0;
+	if (!st->win)
+		return G_SOURCE_REMOVE;
+	if (g_get_monotonic_time() - st->last_self_save_us < 600000)
+		return G_SOURCE_REMOVE;
+
+	ms_config_load(&st->cfg);
+	ms_palette_generate(&st->cfg, &st->pal);
+	ms_theme_css_apply(st->css, &st->pal, st->cfg.font_family);
+	ms_preview_update(st->preview, &st->cfg, &st->pal);
+	sync_widgets_from_cfg(st);
+	sync_local_wall_timer(st);
 	return G_SOURCE_REMOVE;
 }
 
-static gpointer wall_scan_worker(gpointer data)
+static void on_ext_settings_changed(void *data)
 {
-	struct wall_batch_ctx *ctx = data;
-	char *dir = g_build_filename(g_get_home_dir(), "Pictures",
-				     "Wallpapers", NULL);
-	GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
-	int i;
+	struct ms_app_state *st = data;
 
-	if (!g_atomic_int_get(&ctx->cancelled) &&
-	    g_file_test(dir, G_FILE_TEST_IS_DIR))
-		scan_wall_dir(list, dir, 0);
-	g_free(dir);
-
-	if (!g_atomic_int_get(&ctx->cancelled) && list->len > 0) {
-		g_ptr_array_sort(list, cmp_str_ptr);
-		ctx->total = (int)list->len;
-		if (ctx->total > MS_MAX_WALL_CARDS)
-			ctx->total = MS_MAX_WALL_CARDS;
-		ctx->paths = g_new0(char *, (gsize)ctx->total);
-		for (i = 0; i < ctx->total; ++i)
-			ctx->paths[i] = g_strdup(
-				g_ptr_array_index(list, (guint)i));
-	}
-	g_ptr_array_unref(list);
-	g_idle_add(on_wall_scan_done, ctx);
-	return NULL;
+	if (!st->win)
+		return;
+	if (st->ext_reload_id != 0)
+		g_source_remove(st->ext_reload_id);
+	st->ext_reload_id = g_timeout_add(160, on_ext_cfg_reload_cb, st);
 }
 
-static void start_wall_gallery_load(struct ms_app_state *st)
+static void on_wall_ui_apply(bool save_now, bool reload_bar, void *data)
 {
-	struct wall_batch_ctx *ctx;
-	GThread *th;
+	struct ms_app_state *st = data;
 
-	if (st->wall_load_started || !st->wall_flow)
-		return;
-	st->wall_load_started = true;
-	ctx = g_new0(struct wall_batch_ctx, 1);
-	ctx->refcnt = 2;
-	ctx->st = st;
-	st->wall_ctx = ctx;
-	th = g_thread_new("ms-wall-scan", wall_scan_worker, ctx);
-	g_thread_unref(th);
+	st->last_self_save_us = g_get_monotonic_time();
+	if (save_now)
+		ms_config_save(&st->cfg);
+	sync_local_wall_timer(st);
+	schedule_apply(st, reload_bar);
+}
+
+static void on_wall_ui_status(const char *msg, void *data)
+{
+	set_status(data, msg);
 }
 
 /* ---------- 4. 操作栏按钮回调 ---------- */
@@ -1015,17 +676,45 @@ static void on_reset_defaults(GtkButton *btn, gpointer data)
 {
 	struct ms_app_state *st = data;
 	char wall[MS_PATH_MAX];
+	char live[MS_PATH_MAX];
+	char prev[MS_PATH_MAX];
+	char we_dir[MS_PATH_MAX];
+	char we_as[MS_PATH_MAX];
+	enum ms_wall_kind kind = st->cfg.wall_kind;
+	const char *sample_src;
+	struct ms_rgb seeds[MS_SEED_COUNT];
+	double luma;
 
 	(void)btn;
 	snprintf(wall, sizeof(wall), "%s", st->cfg.wallpaper);
+	snprintf(live, sizeof(live), "%s", st->cfg.live_wallpaper);
+	snprintf(prev, sizeof(prev), "%s", st->cfg.live_preview);
+	snprintf(we_dir, sizeof(we_dir), "%s", st->cfg.steam_we_dir);
+	snprintf(we_as, sizeof(we_as), "%s", st->cfg.steam_we_assets);
+
 	ms_config_defaults(&st->cfg);
-	if (wall[0] != '\0')
-		apply_wallpaper_choice(st, wall, false);
-	else {
-		sync_widgets_from_cfg(st);
-		schedule_apply(st, true);
-		set_status(st, "已恢复默认 Android 17 / Material 3 参数");
+	st->cfg.wall_kind = kind;
+	snprintf(st->cfg.wallpaper, sizeof(st->cfg.wallpaper), "%s", wall);
+	snprintf(st->cfg.live_wallpaper, sizeof(st->cfg.live_wallpaper),
+		 "%s", live);
+	snprintf(st->cfg.live_preview, sizeof(st->cfg.live_preview),
+		 "%s", prev);
+	snprintf(st->cfg.steam_we_dir, sizeof(st->cfg.steam_we_dir),
+		 "%s", we_dir);
+	snprintf(st->cfg.steam_we_assets, sizeof(st->cfg.steam_we_assets),
+		 "%s", we_as);
+
+	sample_src = ms_config_active_preview(&st->cfg);
+	luma = st->cfg.wall_luma;
+	if (sample_src[0] != '\0' &&
+	    ms_palette_sample_image(sample_src, seeds, &luma) == 0) {
+		memcpy(st->cfg.seeds, seeds, sizeof(seeds));
+		st->cfg.wall_luma = luma;
 	}
+	sync_widgets_from_cfg(st);
+	schedule_apply(st, true);
+	set_status(st, ms_tr("已恢复默认 Android 17 / Material 3 参数",
+			     "Restored default Android 17 / Material 3"));
 }
 
 /* ---------- 5. Android 17 Expressive 列表瓦片构造器 ---------- */
@@ -1226,22 +915,14 @@ static GtkWidget *make_scroll_page(GtkWidget **body_out)
 static GtkWidget *build_appearance_page(struct ms_app_state *st)
 {
 	const char *themes[3];
-	GtkWidget *body;
-	GtkWidget *page = make_scroll_page(&body);
 	GtkWidget *g1 = make_group_box(
 		ms_tr("主题与动态取色", "Theme & Dynamic Color"));
-	GtkWidget *g2 = make_group_box(ms_tr(
-		"桌面壁纸库（点击卡片直接切换壁纸与配色）",
-		"Wallpaper Gallery (Click to Switch Wallpaper)"));
 	GtkWidget *seg;
-	GtkWidget *wp_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-	GtkWidget *pick_btn = gtk_button_new_with_label(
-		ms_tr("选择文件", "Browse"));
-	GtkWidget *sync_btn = gtk_button_new_with_label(
-		ms_tr("同步 Plasma", "Sync Plasma"));
-	GtkWidget *apply_btn = gtk_button_new_with_label(
-		ms_tr("设为桌面壁纸", "Set Desktop"));
-	GtkWidget *gal_wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+	struct ms_wall_ui_hooks hooks = {
+		.on_apply = on_wall_ui_apply,
+		.on_status = on_wall_ui_status,
+		.user_data = st,
+	};
 
 	themes[0] = ms_tr("深色", "Dark");
 	themes[1] = ms_tr("浅色", "Light");
@@ -1256,8 +937,8 @@ static GtkWidget *build_appearance_page(struct ms_app_state *st)
 	add_switch_tile(st, g1, "wallpaper",
 			ms_tr("选壁纸时同步更换系统壁纸",
 			      "Apply Wallpaper to Desktop"),
-			ms_tr("Plasma 用 wallpaperimage，Niri 走 swaybg",
-			      "Uses swaybg on Niri or Plasma backend"),
+			ms_tr("静态走桌面壁纸，动态走自研渲染并同步 Overview",
+			      "Applies static or built-in live wallpaper"),
 			MS_TILE_MID, MS_MOD_APPLY_WALL, false);
 	add_dbl_tile(st, g1, "palette",
 		     ms_tr("动态色板饱和度增强", "Dynamic Palette Chroma"),
@@ -1272,48 +953,8 @@ static GtkWidget *build_appearance_page(struct ms_app_state *st)
 		     MS_TILE_BOT, &st->cfg.surface_tint, 0.02, 0.24, 0.01,
 		     MS_UNIT_PCT, false);
 
-	st->wall_label = gtk_label_new("");
-	gtk_label_set_xalign(GTK_LABEL(st->wall_label), 0.0);
-	gtk_label_set_ellipsize(GTK_LABEL(st->wall_label),
-				PANGO_ELLIPSIZE_MIDDLE);
-	gtk_widget_set_hexpand(st->wall_label, TRUE);
-	gtk_widget_add_css_class(st->wall_label, "ms-tile-title");
-	gtk_widget_add_css_class(pick_btn, "ms-tonal");
-	gtk_widget_add_css_class(sync_btn, "ms-outlined");
-	gtk_widget_add_css_class(apply_btn, "ms-tertiary");
-	set_pointer(pick_btn);
-	set_pointer(sync_btn);
-	set_pointer(apply_btn);
-
-	gtk_box_append(GTK_BOX(wp_bar), st->wall_label);
-	gtk_box_append(GTK_BOX(wp_bar), pick_btn);
-	gtk_box_append(GTK_BOX(wp_bar), sync_btn);
-	gtk_box_append(GTK_BOX(wp_bar), apply_btn);
-	g_signal_connect(pick_btn, "clicked",
-			 G_CALLBACK(on_pick_wallpaper), st);
-	g_signal_connect(sync_btn, "clicked",
-			 G_CALLBACK(on_sync_plasma), st);
-	g_signal_connect(apply_btn, "clicked",
-			 G_CALLBACK(on_apply_desktop_wall), st);
-
-	/* 上下翻阅的自适应多列壁纸网格（垂直滚动） */
-	st->wall_flow = gtk_flow_box_new();
-	gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(st->wall_flow),
-					GTK_SELECTION_NONE);
-	gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(st->wall_flow), 10);
-	gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(st->wall_flow), 10);
-	gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(st->wall_flow), 3);
-	gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(st->wall_flow), 4);
-	gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(st->wall_flow), TRUE);
-
-	gtk_widget_add_css_class(gal_wrap, "ms-tile");
-	gtk_widget_add_css_class(gal_wrap, "ms-tile-single");
-	gtk_box_append(GTK_BOX(gal_wrap), wp_bar);
-	gtk_box_append(GTK_BOX(gal_wrap), st->wall_flow);
-	gtk_box_append(GTK_BOX(g2), gal_wrap);
-	gtk_box_append(GTK_BOX(body), g1);
-	gtk_box_append(GTK_BOX(body), g2);
-	return page;
+	st->wall_page = ms_wall_ui_create(g1, &st->cfg, &hooks);
+	return st->wall_page;
 }
 
 static GtkWidget *build_layout_page(struct ms_app_state *st)
@@ -1830,18 +1471,6 @@ static void on_dev_hook_status(const char *msg, void *data)
 	set_status(data, msg);
 }
 
-static void cancel_wall_loader(struct ms_app_state *st)
-{
-	if (st->wall_ctx) {
-		g_atomic_int_set(&st->wall_ctx->cancelled, 1);
-		st->wall_ctx->st = NULL;
-		wall_batch_unref(st->wall_ctx);
-		st->wall_ctx = NULL;
-	}
-	st->wall_load_started = false;
-	st->wall_cnt = 0;
-}
-
 static void on_window_destroy(GtkWidget *w, gpointer data)
 {
 	struct ms_app_state *st = data;
@@ -1850,6 +1479,18 @@ static void on_window_destroy(GtkWidget *w, gpointer data)
 	st->status_label = NULL;
 	st->rail_pill = NULL;
 	st->launch_btn = NULL;
+	if (st->cfg_mon) {
+		g_file_monitor_cancel(st->cfg_mon);
+		g_clear_object(&st->cfg_mon);
+	}
+	if (st->local_rot_id != 0) {
+		g_source_remove(st->local_rot_id);
+		st->local_rot_id = 0;
+	}
+	if (st->ext_reload_id != 0) {
+		g_source_remove(st->ext_reload_id);
+		st->ext_reload_id = 0;
+	}
 	if (st->boot_idle_id != 0) {
 		g_source_remove(st->boot_idle_id);
 		st->boot_idle_id = 0;
@@ -1868,7 +1509,6 @@ static void on_window_destroy(GtkWidget *w, gpointer data)
 		/* 窗口关闭前立即落盘并热重载，防止防抖窗口内丢失主题切换 */
 		on_debounced_apply(st);
 	}
-	cancel_wall_loader(st);
 	if (st->css) {
 		gtk_style_context_remove_provider_for_display(
 			gdk_display_get_default(),
@@ -1878,6 +1518,11 @@ static void on_window_destroy(GtkWidget *w, gpointer data)
 	}
 }
 
+/*
+ * ensure_page_built - 按需懒构造指定索引的导航页并挂载到占位槽位
+ *
+ * 首次打开窗口仅构造当前页以压缩冷启动耗时，其余页面随后由空闲预建补齐。
+ */
 static void ensure_page_built(struct ms_app_state *st, int idx)
 {
 	GtkWidget *page = NULL;
@@ -1950,9 +1595,7 @@ static void ensure_page_built(struct ms_app_state *st, int idx)
 
 static void trigger_page_enter(struct ms_app_state *st, int idx)
 {
-	if (idx == 0 && !st->wall_load_started)
-		start_wall_gallery_load(st);
-	else if (idx == 4 && st->icon_page)
+	if (idx == 4 && st->icon_page)
 		ms_icon_ui_on_enter(st->icon_page);
 	else if (idx == 5 && st->sys_page)
 		ms_sys_ui_on_enter(st->sys_page);
@@ -2057,6 +1700,12 @@ static GtkWidget *build_window_content(struct ms_app_state *st)
 	return split;
 }
 
+/*
+ * on_lang_rebuild_idle - 切换中英文后在空闲帧安全重建整个设置中心界面树
+ *
+ * 不能在下拉框信号回调内同步销毁重建父容器（触发 GTK 重入崩溃），故通过
+ * g_idle_add 延后一帧清空全部页面指针与绑定表，再按当前 active_idx 恢复视图。
+ */
 static gboolean on_lang_rebuild_idle(gpointer data)
 {
 	struct ms_app_state *st = data;
@@ -2072,8 +1721,6 @@ static gboolean on_lang_rebuild_idle(gpointer data)
 		g_source_remove(st->prebuild_idle_id);
 		st->prebuild_idle_id = 0;
 	}
-	cancel_wall_loader(st);
-	st->wall_load_started = false;
 	memset(st->page_built, 0, sizeof(st->page_built));
 	memset(st->theme_btns, 0, sizeof(st->theme_btns));
 	memset(st->style_btns, 0, sizeof(st->style_btns));
@@ -2082,8 +1729,7 @@ static gboolean on_lang_rebuild_idle(gpointer data)
 	memset(st->dock_mode_btns, 0, sizeof(st->dock_mode_btns));
 	st->font_dd = NULL;
 	st->font_entry = NULL;
-	st->wall_label = NULL;
-	st->wall_flow = NULL;
+	st->wall_page = NULL;
 	st->icon_page = NULL;
 	st->sys_page = NULL;
 	st->defapp_page = NULL;
@@ -2138,8 +1784,35 @@ static void on_activate(GtkApplication *app, gpointer data)
 	gtk_window_set_title(GTK_WINDOW(st->win), "Material Shell");
 	gtk_window_set_icon_name(GTK_WINDOW(st->win), MS_APP_ID);
 	gtk_window_set_titlebar(GTK_WINDOW(st->win), build_headerbar(st));
-	gtk_window_set_default_size(GTK_WINDOW(st->win), 1060, 780);
-	gtk_widget_set_size_request(st->win, 860, 620);
+	{
+		int mon_w = 0;
+		int mon_h = 0;
+		int def_w = 1060;
+		int def_h = 780;
+		int min_w = 640;
+		int min_h = 460;
+
+		/* 按当前显示器逻辑分辨率自适应，兼顾小屏/高缩放与 4K 大屏 */
+		if (ms_ui_monitor_logical_size(st->win, &mon_w, &mon_h)) {
+			int cap_w = (mon_w * 88) / 100;
+			int cap_h = (mon_h * 86) / 100;
+
+			if (cap_w < def_w)
+				def_w = cap_w;
+			if (cap_h < def_h)
+				def_h = cap_h;
+			if (def_w < min_w)
+				min_w = def_w > 480 ? def_w : 480;
+			if (def_h < min_h)
+				min_h = def_h > 360 ? def_h : 360;
+			if (def_w < min_w)
+				def_w = min_w;
+			if (def_h < min_h)
+				def_h = min_h;
+		}
+		gtk_window_set_default_size(GTK_WINDOW(st->win), def_w, def_h);
+		gtk_widget_set_size_request(st->win, min_w, min_h);
+	}
 	gtk_widget_add_css_class(st->win, "ms-window");
 	g_signal_connect(st->win, "destroy",
 			 G_CALLBACK(on_window_destroy), st);
@@ -2157,8 +1830,10 @@ static void on_activate(GtkApplication *app, gpointer data)
 					 nav_ids[st->active_idx]);
 	set_seg_active(st->nav_btns, MS_NAV_COUNT, st->active_idx);
 
-	/* 先完成首帧呈现，再在空闲帧执行 /proc 检测与异步壁纸目录扫描 */
+	/* 先完成首帧呈现，再在空闲帧执行 /proc 检测与后台预建 */
 	gtk_window_present(GTK_WINDOW(st->win));
+	st->cfg_mon = ms_theme_watch_settings(on_ext_settings_changed, st);
+	sync_local_wall_timer(st);
 	st->boot_idle_id = g_idle_add(on_post_present_boot, st);
 }
 

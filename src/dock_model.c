@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * dock_model.c - 底部任务栏窗口聚合、自定义拖拽排序与 Niri 事件流增量模型
+ *
+ * 设计分离：本模块为纯数据与算法层（零 GTK 依赖），便于单元测试全覆盖验证：
+ *   1. 将多窗口按小写 app_id 聚合成单一应用分组（无 app_id 回退 win:<id>），
+ *      组内按窗口 ID 升序排列保持视觉次序稳定。
+ *   2. 维护用户拖拽排序的持久化顺序表 (~/.config/material-shell/dock-order.txt)
+ *      及带 4px 迟滞死区的拖拽目标槽位计算，杜绝边界来回抖动。
+ *   3. 直接解析 Niri JSON IPC 增量事件（WindowsChanged / FocusChanged 等）
+ *      原地更新窗口切片，免去每次焦点切换全量重启子进程。
+ */
 #include <ctype.h>
 #include <errno.h>
 #include <glib.h>
@@ -19,6 +30,12 @@ static bool is_ascii_space(unsigned char c)
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+/*
+ * ms_dock_group_key - 计算窗口的规范分组键
+ *
+ * 同一应用多实例共享小写 app_id；若特殊/XWayland 窗口 app_id 为空，则回退
+ * "win:<id>" 各自成组，避免无关匿名窗口被误合为一组。
+ */
 void ms_dock_group_key(const struct ms_dock_win *w, char *out, size_t cap)
 {
 	const char *s;
@@ -199,6 +216,13 @@ static int sort_groups_by_order(struct ms_dock_group_list *out,
 	return 0;
 }
 
+/*
+ * ms_dock_build_groups - 将平铺窗口列表按归一化应用键聚合并套用持久化顺序
+ *
+ * 同应用多窗口会收敛为单个 Dock 图标分组（组内窗口按 ID 稳定排序），并依据
+ * order 表排布槽位；任意内存分配失败均通过 err_cleanup 全量回滚，保证输出
+ * 列表处于干净空态。
+ */
 int ms_dock_build_groups(const struct ms_dock_win *wins, size_t n_wins,
 			 const struct ms_dock_order *order,
 			 struct ms_dock_group_list *out)
@@ -304,6 +328,12 @@ static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len)
 	return h;
 }
 
+/*
+ * ms_dock_groups_visual_sig - 计算分组视觉指纹（FNV-1a 64 位哈希）
+ *
+ * 仅编码影响 UI 渲染的字段（分组键顺序、窗口计数、焦点态），供 Dock 轮询与
+ * 事件流快速短路：指纹未变时直接跳过 GTK 控件树重建，降低 CPU 唤醒与闪烁。
+ */
 uint64_t ms_dock_groups_visual_sig(const struct ms_dock_group_list *groups)
 {
 	uint64_t h = UINT64_C(14695981039346656037);
@@ -591,6 +621,12 @@ int ms_dock_order_save(const struct ms_dock_order *ord)
 	return ms_dock_order_save_to(path, ord);
 }
 
+/*
+ * ms_dock_calc_drag_slot - 带迟滞阈值的拖拽目标槽位判定
+ *
+ * 当图标拖至两槽中点附近时，仅在新槽距离比当前槽近出超过 DOCK_DRAG_HYST_PX
+ * 才触发换位，防止指针在边界微抖导致相邻图标来回跳动。
+ */
 int ms_dock_calc_drag_slot(const double *mids, size_t count,
 			   int cur_slot, double cur_x)
 {
@@ -634,6 +670,13 @@ double ms_dock_clamp_drag_x(double raw_x, double min_x, double max_x)
 	return raw_x;
 }
 
+/*
+ * ms_dock_anim_step - 帧率无关的指数阻尼插值步进
+ *
+ * 采用精确闭式解 next = target + (cur - target) * exp(-rate * dt)，并在距目标
+ * 不足 snap_eps 时直接吸附，确保不同刷新率（60/120/240Hz）手感一致且能及时
+ * 停帧进入空闲省电状态。
+ */
 double ms_dock_anim_step(double cur, double target, double dt_sec,
 			 double rate, double snap_eps)
 {
@@ -1024,6 +1067,13 @@ static bool apply_win_focus_changed(const char *obj, const char *end,
 	return changed;
 }
 
+/*
+ * ms_dock_niri_apply_event - 将单行 Niri EventStream JSON 增量合入窗口快照
+ *
+ * 支持四种增量事件：WindowsChanged（全量替换）、WindowOpenedOrChanged（按 ID
+ * 新增/更新并在新窗获焦时清除旧焦点）、WindowClosed（按 ID 移除）、
+ * WindowFocusChanged（支持 null 表示清空焦点）。返回 true 表示状态实际变化。
+ */
 bool ms_dock_niri_apply_event(const char *line, struct ms_dock_win **wins,
 			      size_t *count)
 {

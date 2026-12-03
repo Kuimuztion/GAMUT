@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * thumbs.c - 线程安全的磁盘缩略图缓存与等比 Cover 裁切解码器
+ *
+ * 核心流程：
+ *   1. 将源文件路径、纳秒级 mtime、文件大小、目标尺寸与透明通道标志拼装为键，
+ *      经 FNV-1a 哈希映射到 ~/.cache/material-shell/thumbs/<hash>.{jpg|png}。
+ *   2. 命中磁盘缓存直接读取；未命中则解码缩放并写入进程+线程隔离的 .tmp 文件，
+ *      最后通过原子 rename() 落盘，防止多缩略图工作线程写坏同一缓存文件。
+ */
 #include <errno.h>
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -52,6 +61,10 @@ int ms_thumb_cache_path(const char *path, int w, int h, bool preserve_alpha,
 		return -EIO;
 	}
 
+	/*
+	 * 缓存键混入路径、纳秒 mtime 与字节大小：源文件原地更新后自动失效，
+	 * 无需额外清理旧索引；不透明壁纸存 JPEG 压缩体积，带 Alpha 图标存 PNG。
+	 */
 	snprintf(key, sizeof(key),
 		 "%s|%" PRId64 ".%09ld|%" PRId64 "|%dx%d|%d",
 		 path, mtime, nsec, fsize, w, h, preserve_alpha ? 1 : 0);
@@ -74,6 +87,10 @@ static GdkPixbuf *scale_cover(const char *path, int tw, int th)
 	GdkPixbuf *scaled;
 	GdkPixbuf *crop;
 
+	/*
+	 * 先仅解析图片头部尺寸计算 cover 放大目标，再由 gdk-pixbuf 一次性按需
+	 * 缩放解码，避免将 4K/8K 原图完整解压到内存后再缩小造成峰值内存抖动。
+	 */
 	if (!gdk_pixbuf_get_file_info(path, &iw, &ih) || iw <= 0 || ih <= 0)
 		return gdk_pixbuf_new_from_file_at_scale(path, tw, th,
 							 FALSE, NULL);
@@ -131,6 +148,10 @@ GdkPixbuf *ms_thumb_load_cached(const char *path, int w, int h,
 		return NULL;
 
 	if (cret == 0 && cpath[0] != '\0') {
+		/*
+		 * 临时文件名带 PID 与线程指针，配合同目录原子 g_rename()，
+		 * 确保多个后台缩略图线程并发生成同一路径时互不截断。
+		 */
 		snprintf(tmp, sizeof(tmp), "%s.%d.%p.tmp",
 			 cpath, (int)getpid(), (void *)g_thread_self());
 		if (preserve_alpha)

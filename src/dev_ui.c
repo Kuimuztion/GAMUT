@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * dev_ui.c - 设置中心「开发与调试」诊断面板与运维工具页
+ *
+ * 核心能力：
+ *   - 读取 /proc/<pid>/smaps_rollup 展示设置中心与 --shell-daemon 内存占用，
+ *     以及磁盘缩略图和圆形图标缓存体积。
+ *   - 提供安全的一键重启守护、重载 Waybar/Niri、清理缓存、手动触发 malloc_trim
+ *     及带时间戳的滚动诊断日志，所有外部操作均异步执行并带引用计数保护。
+ */
 #include <errno.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
@@ -17,6 +26,14 @@
 #include "render.h"
 #include "shell_ipc.h"
 
+/*
+ * struct dev_ui_state - 开发调试页运行态
+ * @refcnt:       原子引用计数（页面持有 1 份，异步确认框与延时重启各 +1）
+ * @destroyed:    页面销毁标记，阻断在途异步回调继续写入 GtkTextBuffer
+ * @restarting:   守护重启防重入锁，避免 220ms 窗口内重复拉起双守护
+ * @cancellable:  页面销毁时统一取消未关闭的确认对话框，防回调悬空
+ * @checked_once: 仅在首次切入本页时自动触发一次环境健康检查
+ */
 struct dev_ui_state {
 	gint			refcnt;
 	bool			destroyed;
@@ -45,10 +62,11 @@ static void dev_unref(struct dev_ui_state *st)
 	g_free(st);
 }
 
+/* 单进程常驻物理内存三维度快照（单位均为 MiB） */
 struct proc_mem_info {
-	double	rss_mb;
-	double	pss_mb;
-	double	priv_mb;
+	double	rss_mb;		/* 含共享库的总常驻集（RSS） */
+	double	pss_mb;		/* 共享页按进程均摊后的真实占比（PSS） */
+	double	priv_mb;	/* Private_Clean + Private_Dirty 进程独占内存 */
 };
 
 static void set_ptr(GtkWidget *w)
@@ -94,6 +112,7 @@ static void dev_log(struct dev_ui_state *st, const char *line)
 	g_free(ts);
 }
 
+/* 从 Linux 内核 /proc/<pid>/smaps_rollup 汇总单进程精确物理内存指标 (MiB) */
 static bool read_proc_mem(pid_t pid, struct proc_mem_info *out)
 {
 	char path[64];
@@ -193,6 +212,12 @@ static bool check_niri_config_valid(const char *kdl_path)
 	return ok && g_spawn_check_wait_status(status, NULL);
 }
 
+/*
+ * run_health_check - 汇总当前会话运行健康度并输出诊断日志
+ *
+ * 依次测量：--shell-daemon UNIX 套接字往返延迟、niri validate KDL 语法校验、
+ * Waybar 配置存在性、当前进程与守护进程内存（PSS/RSS）、以及磁盘缓存体积。
+ */
 static void run_health_check(struct dev_ui_state *st)
 {
 	char kdl[MS_PATH_MAX];
@@ -413,6 +438,12 @@ static gboolean on_spawn_daemon_timer(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * on_restart_daemon_clicked - 两段式优雅重启 --shell-daemon
+ *
+ * 先经 IPC 发送 "quit" 令旧守护正常清理 UNIX 套接字与 PID 文件，再延迟
+ * 220ms 拉起新进程，避免新旧守护抢占同一套接字路径导致启动失败。
+ */
 static void on_restart_daemon_clicked(GtkButton *btn, gpointer data)
 {
 	struct dev_ui_state *st = data;

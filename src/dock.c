@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * dock.c - 底部圆形图标真实窗口任务栏（Niri 事件流 + 弹簧拖拽 + 自动收起）
+ *
+ * 架构与交互特性：
+ *   1. 直连 $NIRI_SOCKET 订阅原生事件流（断线 1s 自动重连，非 Niri 环境回退
+ *      600ms 轮询），零额外子进程开销实现窗口焦点与开关毫秒级同步。
+ *   2. 自定义容器 (dock_row) 支持 60fps 阻尼位移动画与拖拽项置顶绘制，
+ *      拖放结束持久化排序到 dock-order.txt。
+ *   3. 三态显隐（常驻 / 自动收起 / 永远隐藏 + 单按 Win 键呼出），自动收起时
+ *      使用独立 2px 透明底边感应条 (sensor_win) 触发平滑滑入。
+ */
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
@@ -26,15 +37,22 @@
 #include "win_key.h"
 
 #define DOCK_APP_ID		MS_APP_ID ".dock"
-#define DOCK_POLL_MS		600
-#define DOCK_NIRI_RECONN_MS	1000
-#define DOCK_NIRI_BUF_LIMIT	(4 * 1024 * 1024)
-#define DOCK_TEX_SZ		72
-#define DOCK_ROW_GAP		4
-#define DOCK_DRAG_SCALE		1.05
-#define DOCK_AUTOHIDE_LEAVE_MS	320U
-#define DOCK_AUTOHIDE_IDLE_MS	900U
+#define DOCK_POLL_MS		600		/* 非 Niri/断线回退轮询(ms) */
+#define DOCK_NIRI_RECONN_MS	1000		/* Niri 事件流重连间隔(ms) */
+#define DOCK_NIRI_BUF_LIMIT	(4 * 1024 * 1024) /* 事件流 4MiB 防膨胀上限 */
+#define DOCK_TEX_SZ		72		/* 缓存图标纹理边长(px) */
+#define DOCK_ROW_GAP		4		/* 图标行相邻按钮间距（px） */
+#define DOCK_DRAG_SCALE		1.05		/* 拖拽浮起时的轻微放大倍率 */
+#define DOCK_AUTOHIDE_LEAVE_MS	320U		/* 移出 Dock 收起延迟(ms) */
+#define DOCK_AUTOHIDE_IDLE_MS	900U		/* 贴底滑出未进入兜底延迟 */
 
+/*
+ * struct dock_btn_anim - 单个 Dock 图标的帧动画插值状态
+ * @slot_x: 本次布局分配到的逻辑左坐标（px）
+ * @slot_w: 本次布局分配到的逻辑宽度（px）
+ * @dx:     视觉 X 偏移量（px），FLIP 换位或拖拽时按阻尼指数收敛至 0
+ * @scale:  当前绘制缩放倍率（常规 1.0，拖拽浮起时缓动至 DOCK_DRAG_SCALE）
+ */
 struct dock_btn_anim {
 	double	slot_x;
 	double	slot_w;
@@ -42,6 +60,32 @@ struct dock_btn_anim {
 	double	scale;
 };
 
+struct dock_state;
+
+/* 主线程 dock_state 与后台图标映射线程间的原子存活守卫，根除退出期 UAF */
+struct dock_guard {
+	gint			refcnt;
+	gint			alive;
+	struct dock_state	*st;
+};
+
+static void dock_guard_unref(struct dock_guard *g)
+{
+	if (g && g_atomic_int_dec_and_test(&g->refcnt))
+		g_free(g);
+}
+
+/*
+ * struct dock_state - 底部任务栏全局运行态（仅 GTK 主线程读写）
+ * @sensor_win:      自动收起模式下的 3px 贴底透明感应条窗口
+ * @icon_map:        小写 app_id/WMClass -> 圆形 PNG 路径哈希表（后台线程构建）
+ * @tex_cache:       路径 -> GdkTexture 内存缓存，避免每次刷新重复解码磁盘图
+ * @miss_refreshed:  记录已触发过补扫的未知 app_id，防新应用无图标时死循环重扫
+ * @last_sig:        上次渲染的分组视觉签名，不变时跳过全量 DOM 重建
+ * @drag_pop_err:    跨过拖拽阈值瞬间的起始位移差，60ms 内平滑衰减消除跳变
+ * @suppress_click:  拖拽释放当帧屏蔽 button::clicked，防止拖完顺带切窗
+ * @pending_refresh: 拖拽/落位/右键菜单展开期间暂存的延迟重绘标志
+ */
 struct dock_state {
 	GtkWidget			*win;
 	GtkWidget			*sensor_win;
@@ -60,7 +104,7 @@ struct dock_state {
 	struct ms_dock_group_list	groups;
 	struct ms_dock_order		order;
 	GCancellable			*cancellable;
-	GThread				*map_thread;
+	struct dock_guard		*guard;
 	GString				*niri_ev_buf;
 	int				niri_ev_fd;
 	guint				niri_ev_src;
@@ -181,6 +225,12 @@ static void dock_row_measure(GtkWidget *w, GtkOrientation ori, int for_size,
 	}
 }
 
+/*
+ * dock_row_size_allocate - 自定义图标行排版与每项平滑位移/缩放变换
+ *
+ * 将各图标的逻辑槽位 X 记录到 dock_btn_anim.slot_x，再叠加阻尼偏移 dx 与
+ * 拖拽缩放 scale 构造 GskTransform，确保拖动或换位时零抖动重排。
+ */
 static void dock_row_size_allocate(GtkWidget *w, int width, int height,
 				   int baseline)
 {
@@ -238,6 +288,12 @@ static void dock_row_size_allocate(GtkWidget *w, int width, int height,
 	}
 }
 
+/*
+ * dock_row_snapshot - 自定义绘制序：将正在拖拽/落位的 raised 图标置顶绘制
+ *
+ * 标准 GtkBox 严格按子链顺序绘制，左侧图标向右拖时会被右侧图标遮挡；此处
+ * 跳过 row->raised 并在末尾单独 snapshot，实现无 z-fighting 的顶层浮起效果。
+ */
 static void dock_row_snapshot(GtkWidget *w, GtkSnapshot *snap)
 {
 	struct dock_row *row = (struct dock_row *)w;
@@ -330,7 +386,7 @@ static void dock_row_clear(GtkWidget *w)
 }
 
 struct icon_map_job {
-	struct dock_state	*st;
+	struct dock_guard	*guard;
 	GHashTable		*map;
 };
 
@@ -459,15 +515,11 @@ static void start_icon_map_async(struct dock_state *st);
 static gboolean on_icon_map_ready(gpointer data)
 {
 	struct icon_map_job *job = data;
-	struct dock_state *st = job->st;
+	struct dock_state *st = job->guard ? job->guard->st : NULL;
 
-	if (st->map_thread) {
-		g_thread_join(st->map_thread);
-		st->map_thread = NULL;
-	}
-	st->map_inflight = false;
-
-	if (!st->destroyed && st->win) {
+	if (job->guard && g_atomic_int_get(&job->guard->alive) &&
+	    st && !st->destroyed && st->win) {
+		st->map_inflight = false;
 		g_clear_pointer(&st->icon_map, g_hash_table_destroy);
 		st->icon_map = job->map;
 		job->map = NULL;
@@ -486,24 +538,27 @@ static gboolean on_icon_map_ready(gpointer data)
 	}
 	if (job->map)
 		g_hash_table_destroy(job->map);
+	dock_guard_unref(job->guard);
 	g_free(job);
 	return G_SOURCE_REMOVE;
 }
 
 static gpointer icon_map_worker(gpointer data)
 {
-	struct dock_state *st = data;
-	struct icon_map_job *job = g_new0(struct icon_map_job, 1);
+	struct icon_map_job *job = data;
 
-	job->st = st;
-	job->map = build_dock_icon_map();
+	if (g_atomic_int_get(&job->guard->alive))
+		job->map = build_dock_icon_map();
 	g_idle_add(on_icon_map_ready, job);
 	return NULL;
 }
 
 static void start_icon_map_async(struct dock_state *st)
 {
-	if (!st || st->destroyed)
+	struct icon_map_job *job;
+	GThread *th;
+
+	if (!st || st->destroyed || !st->guard)
 		return;
 	if (st->map_inflight) {
 		st->map_retry_needed = true;
@@ -511,7 +566,11 @@ static void start_icon_map_async(struct dock_state *st)
 	}
 	st->map_inflight = true;
 	st->map_retry_needed = false;
-	st->map_thread = g_thread_new("ms-dock-imap", icon_map_worker, st);
+	job = g_new0(struct icon_map_job, 1);
+	g_atomic_int_inc(&st->guard->refcnt);
+	job->guard = st->guard;
+	th = g_thread_new("ms-dock-imap", icon_map_worker, job);
+	g_thread_unref(th);
 }
 
 static const char *lookup_compact_rdns(GHashTable *map, const char *low)
@@ -540,6 +599,13 @@ static const char *lookup_compact_rdns(GHashTable *map, const char *low)
 	return j > 0 ? g_hash_table_lookup(map, buf) : NULL;
 }
 
+/*
+ * lookup_window_icon - 多级回退解析 Wayland app_id / 标题对应的图标路径
+ *
+ * 查找顺序：完整小写 app_id -> 去反向域名及分隔符紧缩串（如 org.kde.dolphin
+ * 匹配 kdedolphin） -> 末段短名（dolphin） -> 窗口标题兜底，兼容 Flatpak 与
+ * XWayland 应用命名不一致场景。
+ */
 static const char *lookup_window_icon(GHashTable *map, const char *app_id,
 				      const char *title)
 {
@@ -634,6 +700,7 @@ static void fetch_windows_kdotool(GPtrArray *out)
 	}
 	g_free(bin);
 	if (!ids_s || !cls_s || !nam_s)
+		/* kdotool 任一字段查询失败，统一释放已分配输出后返回 */
 		goto out_free;
 
 	if (act_s) {
@@ -1132,6 +1199,12 @@ static void reorder_row_with_flip(struct dock_state *st, int target_slot)
 	}
 }
 
+/*
+ * on_dock_anim_tick - 绑定 Wayland GdkFrameClock 的 60fps 阻尼弹簧步进回调
+ *
+ * 推动拖拽目标误差 (drag_pop_err)、其余图标 FLIP 归位偏移 (dx) 及放大倍率
+ * 指数收敛；全部子项静止后自动注销自身并触发挂起刷新/自动收起，保持空闲零唤醒。
+ */
 static gboolean on_dock_anim_tick(GtkWidget *w, GdkFrameClock *clock,
 				  gpointer data)
 {
@@ -1245,6 +1318,12 @@ static void commit_reordered_row(struct dock_state *st)
 	g_ptr_array_unref(keys);
 }
 
+/*
+ * finish_row_drag - 结束或取消拖拽，启动落位缓动并持久化新顺序
+ *
+ * 若曾越过拖拽阈值（was_active），经 g_idle_add 延后到下一次事件循环才清除
+ * suppress_click，确保松手瞬间 GTK 派发的 clicked 信号不会误触发切窗。
+ */
 static void finish_row_drag(struct dock_state *st)
 {
 	GtkWidget *released;
@@ -1766,6 +1845,13 @@ static bool write_all_fd(int fd, const char *buf, size_t len)
 	return true;
 }
 
+/*
+ * on_niri_ev_io - 消费 Niri EventStream 非阻塞行协议（NDJSON）
+ *
+ * 一次读满至 EAGAIN，按 '\n' 逐行交给 ms_dock_niri_apply_event 增量更新窗口
+ * 快照，整批消费完毕仅触发一次 UI 重绘；若对端关闭或缓冲超 4MiB 立即降级轮询
+ * 并安排 1s 重连。
+ */
 static gboolean on_niri_ev_io(gint fd, GIOCondition cond, gpointer data)
 {
 	struct dock_state *st = data;
@@ -1826,6 +1912,11 @@ static gboolean on_niri_ev_io(gint fd, GIOCondition cond, gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/*
+ * start_niri_event_stream - 直连 $NIRI_SOCKET 订阅原生窗口事件流
+ *
+ * 握手成功后停掉 600ms 轮询与快速补询定时器，做到空闲零子进程、窗口切换零延迟。
+ */
 static bool start_niri_event_stream(struct dock_state *st)
 {
 	static const char req[] = "\"EventStream\"\n";
@@ -2079,6 +2170,13 @@ static void sync_winkey_monitor(struct dock_state *st, bool want)
 	}
 }
 
+/*
+ * apply_dock_mode - 切换任务栏三态（常驻 / 自动收起 / 永远隐藏）
+ *
+ * - 常驻模式：置于 TOP 层并启用 auto_exclusive_zone 预留底部工作区空间；
+ * - 自动收起：置于 OVERLAY 层且 exclusive_zone=0，启用 3px 底边感应窗；
+ * - 永远隐藏：隐藏感应窗，仅响应单按 Win 键或 IPC dock:toggle 呼出。
+ */
 static void apply_dock_mode(struct dock_state *st, bool force)
 {
 	enum ms_dock_mode mode = st->cfg.dock_mode;
@@ -2181,6 +2279,12 @@ static void on_dock_destroy(GtkWidget *w, gpointer data)
 
 	(void)w;
 	st->destroyed = true;
+	if (st->guard) {
+		g_atomic_int_set(&st->guard->alive, 0);
+		st->guard->st = NULL;
+		dock_guard_unref(st->guard);
+		st->guard = NULL;
+	}
 	if (st->cancellable) {
 		g_cancellable_cancel(st->cancellable);
 		g_clear_object(&st->cancellable);
@@ -2291,6 +2395,10 @@ static void init_dock_window(GtkApplication *app, struct dock_state *st)
 	st->niri_ev_fd = -1;
 	st->niri_ev_buf = g_string_sized_new(4096);
 	st->cancellable = g_cancellable_new();
+	st->guard = g_new0(struct dock_guard, 1);
+	st->guard->refcnt = 1;
+	st->guard->alive = 1;
+	st->guard->st = st;
 	st->tex_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
 					      g_free, g_object_unref);
 	st->last_focused = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -2445,9 +2553,11 @@ void ms_dock_detach(struct ms_dock_handle *h)
 		if (!st->destroyed && st->win)
 			gtk_window_destroy(GTK_WINDOW(st->win));
 		st->destroyed = true;
-		if (st->map_thread) {
-			g_thread_join(st->map_thread);
-			st->map_thread = NULL;
+		if (st->guard) {
+			g_atomic_int_set(&st->guard->alive, 0);
+			st->guard->st = NULL;
+			dock_guard_unref(st->guard);
+			st->guard = NULL;
 		}
 		g_free(st);
 	}
@@ -2469,9 +2579,11 @@ int ms_dock_run(const struct ms_config *cfg, const struct ms_palette *pal)
 	g_signal_connect(app, "activate", G_CALLBACK(on_dock_activate), st);
 	status = g_application_run(G_APPLICATION(app), 0, NULL);
 	st->destroyed = true;
-	if (st->map_thread) {
-		g_thread_join(st->map_thread);
-		st->map_thread = NULL;
+	if (st->guard) {
+		g_atomic_int_set(&st->guard->alive, 0);
+		st->guard->st = NULL;
+		dock_guard_unref(st->guard);
+		st->guard = NULL;
 	}
 	g_object_unref(app);
 	g_free(st);

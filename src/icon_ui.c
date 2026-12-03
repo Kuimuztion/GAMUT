@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * icon_ui.c - 设置中心「应用图标」GTK4 管理页与单图标圆形化实验室
+ *
+ * 架构职责：
+ *   - 概览页展示系统当前图标皮肤、巡检进度及输出尺寸/底盘策略/巡检间隔配置。
+ *   - 实验室面板允许任选单个图标实时预览 4x SSAA 圆形化前后对比与形态诊断。
+ *   - 应用列表按分类筛选并分批 idle 渲染（首批 12 条，后续每批 10 条），
+ *     配合局部纹理缓存与 60ms 进度防抖，避免数百个桌面应用一次性撑爆 UI 帧率。
+ */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,19 +18,20 @@
 #include "icon_ui.h"
 #include "icon_watch.h"
 #include "icons.h"
+#include "render.h"
 #include "shell_ipc.h"
 #include "thumbs.h"
 
-#define IU_FILTER_ALL		0
-#define IU_FILTER_CIRCLE	1
-#define IU_FILTER_SQ_FIT	2
-#define IU_FILTER_SQ_CLIP	3
-#define IU_FILTER_BARE		4
-#define IU_FILTER_APPLIED	5
-#define IU_MAX_ROWS		200
-#define IU_INITIAL_BATCH	12
-#define IU_IDLE_BATCH		10
-#define IU_SUMMARY_DEBOUNCE_MS	60U
+#define IU_FILTER_ALL		0	/* 筛选全部已查验应用 */
+#define IU_FILTER_CIRCLE	1	/* 仅看原生圆形图标 */
+#define IU_FILTER_SQ_FIT	2	/* 仅看安全内切方图 */
+#define IU_FILTER_SQ_CLIP	3	/* 仅看需留白缩入方图 */
+#define IU_FILTER_BARE		4	/* 仅看无底盘纯 Logo */
+#define IU_FILTER_APPLIED	5	/* 仅看已写用户 .desktop 生效项 */
+#define IU_MAX_ROWS		200	/* 管理列表最大渲染行数防 UI 过长 */
+#define IU_INITIAL_BATCH	12	/* 打开列表首批同步插入行数 */
+#define IU_IDLE_BATCH		10	/* 空闲帧每批增量追加行数 */
+#define IU_SUMMARY_DEBOUNCE_MS	60U	/* 统计栏合并刷新防抖时长（ms） */
 
 struct icon_ui_ctx;
 
@@ -32,6 +42,7 @@ struct icon_ui_guard {
 	struct icon_ui_ctx	*c;
 };
 
+/* 实验室单图标后台分析/渲染任务载荷，完成经 g_idle_add 回传主线程更新对比图 */
 struct lab_job {
 	struct icon_ui_guard	*guard;
 	char			src[MS_PATH_MAX];
@@ -43,6 +54,7 @@ struct lab_job {
 	int			ret;
 };
 
+/* 图标管理页主上下文：协调托管 icon_watcher 线程、实验室预览与列表增量渲染 */
 struct icon_ui_ctx {
 	GtkWindow			*win;
 	struct ms_config		*cfg;
@@ -68,7 +80,6 @@ struct icon_ui_ctx {
 	char				lab_src[MS_PATH_MAX];
 	char				lab_out[MS_PATH_MAX];
 	bool				lab_ready;
-	bool				lab_started;
 	GtkWidget			*mgr_list_box;
 	GtkWidget			*mgr_progress;
 	GtkWidget			*mgr_pbar;
@@ -130,6 +141,12 @@ static void set_active_btn(GtkWidget **btns, int cnt, int active)
 	}
 }
 
+/*
+ * load_picture_file_cached - 加载图标缩略图到 GtkPicture，46px 列表项走内存缓存
+ *
+ * 管理列表每行均展示原图与圆形图（46x46），筛选切换会重建行控件；缓存
+ * 46px GdkTexture 后切筛选零磁盘解码，手动重生成时按路径精准失效单条。
+ */
 static void load_picture_file_cached(struct icon_ui_ctx *c, GtkWidget *pic,
 				     const char *path, int sz)
 {
@@ -171,7 +188,7 @@ static void load_picture_file(GtkWidget *pic, const char *path, int sz)
 	load_picture_file_cached(NULL, pic, path, sz);
 }
 
-/* ---------- 1. 后台异步单图标工作台（如 grok.png） ---------- */
+/* ---------- 1. 后台异步单图标工作台 ---------- */
 
 static gboolean on_lab_done(gpointer data)
 {
@@ -218,6 +235,12 @@ out_free:
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * lab_worker - 后台线程执行单图标形态分析、底盘选色与 4x SSAA 圆形渲染
+ *
+ * 与主线程通过 lab_job 传值隔离（拷贝 cfg/pal 快照），避免读写共享配置竞态；
+ * 无论成功或失败均投递 on_lab_done 归还 guard 引用并释放作业对象。
+ */
 static gpointer lab_worker(gpointer data)
 {
 	struct lab_job *j = data;
@@ -266,7 +289,6 @@ static void start_lab_icon_async(struct icon_ui_ctx *c, const char *path)
 
 	if (!path || !g_file_test(path, G_FILE_TEST_IS_REGULAR) || !c->guard)
 		return;
-	c->lab_started = true;
 	j = g_new0(struct lab_job, 1);
 	g_atomic_int_inc(&c->guard->refcnt);
 	j->guard = c->guard;
@@ -279,7 +301,8 @@ static void start_lab_icon_async(struct icon_ui_ctx *c, const char *path)
 
 static void on_lab_file_chosen(GObject *src, GAsyncResult *res, gpointer data)
 {
-	struct icon_ui_ctx *c = data;
+	struct icon_ui_guard *g = data;
+	struct icon_ui_ctx *c = g ? g->c : NULL;
 	GError *err = NULL;
 	GFile *file;
 	char *path;
@@ -288,7 +311,13 @@ static void on_lab_file_chosen(GObject *src, GAsyncResult *res, gpointer data)
 	g_object_unref(src);
 	if (!file) {
 		g_clear_error(&err);
-		return;
+		/* 用户取消选择或弹窗异常关闭，释放守卫引用 */
+		goto out_unref;
+	}
+	if (!g || !g_atomic_int_get(&g->alive) || !c) {
+		g_object_unref(file);
+		/* 页面已销毁，丢弃迟到的异步文件选择结果 */
+		goto out_unref;
 	}
 	path = g_file_get_path(file);
 	g_object_unref(file);
@@ -296,16 +325,24 @@ static void on_lab_file_chosen(GObject *src, GAsyncResult *res, gpointer data)
 		start_lab_icon_async(c, path);
 		g_free(path);
 	}
+
+out_unref:
+	guard_unref(g);
 }
 
 static void on_pick_lab_icon(GtkButton *btn, gpointer data)
 {
 	struct icon_ui_ctx *c = data;
-	GtkFileDialog *fd = gtk_file_dialog_new();
-	GtkFileFilter *flt = gtk_file_filter_new();
-	GListStore *store = g_list_store_new(GTK_TYPE_FILE_FILTER);
+	GtkFileDialog *fd;
+	GtkFileFilter *flt;
+	GListStore *store;
 
 	(void)btn;
+	if (!c || !c->guard)
+		return;
+	fd = gtk_file_dialog_new();
+	flt = gtk_file_filter_new();
+	store = g_list_store_new(GTK_TYPE_FILE_FILTER);
 	gtk_file_filter_set_name(flt, "图标图片 (PNG/SVG/WebP)");
 	gtk_file_filter_add_suffix(flt, "png");
 	gtk_file_filter_add_suffix(flt, "svg");
@@ -314,19 +351,23 @@ static void on_pick_lab_icon(GtkButton *btn, gpointer data)
 
 	gtk_file_dialog_set_title(fd, "选择待测试与圆形化的图标");
 	gtk_file_dialog_set_filters(fd, G_LIST_MODEL(store));
-	gtk_file_dialog_open(fd, c->win, NULL, on_lab_file_chosen, c);
+	g_atomic_int_inc(&c->guard->refcnt);
+	gtk_file_dialog_open(fd, c->win, NULL, on_lab_file_chosen, c->guard);
 	g_object_unref(store);
 	g_object_unref(flt);
 }
 
-static void on_test_grok_clicked(GtkButton *btn, gpointer data)
+static void on_test_sample_clicked(GtkButton *btn, gpointer data)
 {
 	struct icon_ui_ctx *c = data;
-	char *p = g_build_filename(g_get_home_dir(), "Downloads",
-				   "grok.png", NULL);
+	char *p;
 
 	(void)btn;
-	start_lab_icon_async(c, p);
+	ms_render_ensure_self_icon();
+	p = g_build_filename(g_get_user_data_dir(), "icons", "hicolor",
+			     "scalable", "apps", MS_APP_ID ".svg", NULL);
+	if (g_file_test(p, G_FILE_TEST_IS_REGULAR))
+		start_lab_icon_async(c, p);
 	g_free(p);
 }
 
@@ -399,6 +440,12 @@ static void on_row_mode_changed(GObject *obj, GParamSpec *ps, gpointer data)
 		c->apps.items[idx].mode = (enum ms_icon_mode)sel;
 }
 
+/*
+ * on_row_gen_clicked - 手动按选定策略重生成单应用圆形图标并永久锁定
+ *
+ * 写入 manual 标记到 icon-verified.ini 后，后台周期巡检永不覆盖该应用；
+ * 同时精准剔除局部纹理缓存并通过 IPC 通知 --shell-daemon 刷新 Dock 图标。
+ */
 static void on_row_gen_clicked(GtkButton *btn, gpointer data)
 {
 	struct icon_ui_ctx *c = data;
@@ -1032,8 +1079,8 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 	GtkWidget *lab_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	GtkWidget *pick_btn = gtk_button_new_with_label(
 		ms_tr("选择任意图标测试", "Pick Icon to Test"));
-	GtkWidget *grok_btn = gtk_button_new_with_label(
-		ms_tr("实测 grok.png", "Test grok.png"));
+	GtkWidget *sample_btn = gtk_button_new_with_label(
+		ms_tr("测试示例图标", "Test Sample Icon"));
 	GtkWidget *cmp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
 	GtkWidget *l1;
 	GtkWidget *l2;
@@ -1160,14 +1207,14 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 	gtk_box_append(GTK_BOX(body), gtitle2);
 
 	gtk_widget_add_css_class(pick_btn, "ms-tonal");
-	gtk_widget_add_css_class(grok_btn, "ms-tertiary");
+	gtk_widget_add_css_class(sample_btn, "ms-tertiary");
 	set_ptr(pick_btn);
-	set_ptr(grok_btn);
+	set_ptr(sample_btn);
 	g_signal_connect(pick_btn, "clicked", G_CALLBACK(on_pick_lab_icon), c);
-	g_signal_connect(grok_btn, "clicked",
-			 G_CALLBACK(on_test_grok_clicked), c);
+	g_signal_connect(sample_btn, "clicked",
+			 G_CALLBACK(on_test_sample_clicked), c);
 	gtk_box_append(GTK_BOX(lab_btns), pick_btn);
-	gtk_box_append(GTK_BOX(lab_btns), grok_btn);
+	gtk_box_append(GTK_BOX(lab_btns), sample_btn);
 
 	c->lab_orig_pic = gtk_picture_new();
 	c->lab_out_pic = gtk_picture_new();
@@ -1338,13 +1385,5 @@ void ms_icon_ui_on_enter(GtkWidget *page)
 	c = g_object_get_data(G_OBJECT(page), "icon-ui-ctx");
 	if (!c)
 		return;
-	if (!c->lab_started) {
-		char *grok = g_build_filename(g_get_home_dir(), "Downloads",
-					      "grok.png", NULL);
-
-		if (g_file_test(grok, G_FILE_TEST_IS_REGULAR))
-			start_lab_icon_async(c, grok);
-		g_free(grok);
-	}
 	ensure_watcher_running(c);
 }

@@ -16,22 +16,27 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
-#include "../src/config.h"
-#include "../src/default_apps.h"
-#include "../src/dock_model.h"
-#include "../src/i18n.h"
-#include "../src/icon_watch.h"
-#include "../src/icons.h"
-#include "../src/keybinds.h"
-#include "../src/niri_ws.h"
-#include "../src/palette.h"
-#include "../src/panel_core.h"
-#include "../src/render.h"
-#include "../src/shell_ipc.h"
-#include "../src/shot_core.h"
-#include "../src/sys_ctrl.h"
-#include "../src/thumbs.h"
-#include "../src/win_key.h"
+#include "config.h"
+#include "default_apps.h"
+#include "dock_model.h"
+#include "i18n.h"
+#include "icon_watch.h"
+#include "icons.h"
+#include "keybinds.h"
+#include "niri_ws.h"
+#include "palette.h"
+#include "panel_core.h"
+#include "render.h"
+#include "shell_ipc.h"
+#include "shot_core.h"
+#include "sys_ctrl.h"
+#include "thumbs.h"
+#include "wall_lib.h"
+#include "we_particles.h"
+#include "we_pkg.h"
+#include "we_puppet.h"
+#include "we_shader.h"
+#include "win_key.h"
 
 /* 生成测试用确定性 PNG（含双主色渐变与高对比点缀，无随机源） */
 static int make_test_png(const char *path, uint8_t r1, uint8_t g1, uint8_t b1,
@@ -1742,6 +1747,11 @@ static void test_panel_core_notif_clip_devices(const char *tmp_dir)
 		"\"body\":\"Hello World\",\"urgency\":\"normal\"},"
 		"{\"id\":1,\"app_name\":\"System\",\"summary\":\"Alert\","
 		"\"body\":\"Disk 90%\",\"urgency\":\"critical\"}]";
+	const char *mako_legacy_j =
+		"{\"data\":[[{\"app-name\":{\"data\":\"LegacyApp\"},"
+		"\"summary\":{\"data\":\"Hi\"},"
+		"\"body\":{\"data\":\"{brace} \\\"q\\\" \\u4e2d\"},"
+		"\"urgency\":{\"data\":2}}]]}";
 	const char *lsblk_j =
 		"{\"blockdevices\":["
 		"{\"name\":\"sda\",\"size\":500000000000,\"rm\":false,"
@@ -1781,12 +1791,22 @@ static void test_panel_core_notif_clip_devices(const char *tmp_dir)
 	assert(ms_notif_store_push(&ns, "QQ", "Friend", "Hello World",
 				   1, ns.items[0].ts + 1));
 	assert(ns.count == 2);
+	/* 兼容旧版 makoctl 嵌套 JSON、Unicode 转义与空应用名归一化去重 */
+	assert(ms_notif_store_parse_mako_json(&ns, mako_legacy_j) == 1);
+	assert(ns.count == 3);
+	assert(strcmp(ns.items[0].app_name, "LegacyApp") == 0);
+	assert(strcmp(ns.items[0].body, "{brace} \"q\" 中") == 0);
+	assert(ns.items[0].urgency == 2);
+	assert(ms_notif_store_push(&ns, "", "SysTitle", "SysBody", 1, 1000));
+	assert(ns.count == 4);
+	assert(ms_notif_store_push(&ns, "", "SysTitle", "SysBody", 1, 1001));
+	assert(ns.count == 4);
 	assert(ms_notif_store_save_to(npath, &ns) == 0);
 	ms_notif_store_init(&ns2);
 	assert(ms_notif_store_load_from(npath, &ns2) == 0);
-	assert(ns2.count == 2 && strcmp(ns2.items[0].body, "Hello World") == 0);
+	assert(ns2.count == 4 && strcmp(ns2.items[0].body, "SysBody") == 0);
 	assert(ms_notif_store_remove(&ns2, ns2.items[0].id));
-	assert(ns2.count == 1);
+	assert(ns2.count == 3);
 	ms_notif_store_destroy(&ns);
 	ms_notif_store_destroy(&ns2);
 
@@ -2025,6 +2045,754 @@ static void test_self_exe_deleted_strip(const char *tmp_dir)
 	g_free(real_del);
 }
 
+static void wr_le32(GByteArray *arr, uint32_t v)
+{
+	uint8_t b[4];
+
+	b[0] = (uint8_t)(v & 0xFFU);
+	b[1] = (uint8_t)((v >> 8) & 0xFFU);
+	b[2] = (uint8_t)((v >> 16) & 0xFFU);
+	b[3] = (uint8_t)((v >> 24) & 0xFFU);
+	g_byte_array_append(arr, b, 4);
+}
+
+static void test_wallpaper_config_and_static_scan(const char *tmp_dir)
+{
+	struct ms_config a;
+	struct ms_config b;
+	struct ms_static_wall_list slist;
+	char *ini = g_build_filename(tmp_dir, "wall_cfg.ini", NULL);
+	char *root = g_build_filename(tmp_dir, "WallRoot", NULL);
+	char *sub1 = g_build_filename(root, "千咲", "深层 子目录", NULL);
+	char *sub2 = g_build_filename(root, "alpha", "beta", "gamma", NULL);
+	char *sym_loop = g_build_filename(sub2, "loop_back", NULL);
+	char *p_img;
+	int i;
+
+	ms_config_defaults(&a);
+	assert(a.wall_kind == MS_WALL_STATIC);
+	assert(!a.wall_auto_rotate);
+	assert(a.wall_rotate_min == 10);
+
+	/* 合法与非法轮换间隔钳位校验 */
+	assert(ms_wall_rotate_minutes_valid(2) == 2);
+	assert(ms_wall_rotate_minutes_valid(6) == 6);
+	assert(ms_wall_rotate_minutes_valid(10) == 10);
+	assert(ms_wall_rotate_minutes_valid(20) == 20);
+	assert(ms_wall_rotate_minutes_valid(30) == 30);
+	assert(ms_wall_rotate_minutes_valid(15) == 10);
+	assert(ms_wall_rotate_minutes_valid(0) == 10);
+
+	a.wall_kind = MS_WALL_LIVE;
+	a.wall_auto_rotate = true;
+	a.wall_rotate_min = 99;
+	snprintf(a.steam_we_dir, sizeof(a.steam_we_dir), "%s", root);
+	ms_config_clamp(&a);
+	assert(a.wall_rotate_min == 10);
+	a.wall_rotate_min = 20;
+	assert(ms_config_save_to(ini, &a) == 0);
+	assert(ms_config_load_from(ini, &b) == 0);
+	assert(b.wall_kind == MS_WALL_LIVE);
+	assert(b.wall_auto_rotate);
+	assert(b.wall_rotate_min == 20);
+	assert(strcmp(b.steam_we_dir, root) == 0);
+
+	/* 递归扫描多层子目录 + 超过原 48 上限 + 符号链接闭环保护 */
+	assert(g_mkdir_with_parents(sub1, 0755) == 0);
+	assert(g_mkdir_with_parents(sub2, 0755) == 0);
+	p_img = g_build_filename(sub1, "深层 图.png", NULL);
+	assert(make_test_png(p_img, 40, 120, 220, 240, 160, 80) == 0);
+	g_free(p_img);
+	for (i = 0; i < 55; ++i) {
+		char fname[32];
+
+		snprintf(fname, sizeof(fname), "img_%02d.jpg", i);
+		p_img = g_build_filename(i % 2 ? sub2 : root, fname, NULL);
+		assert(g_file_set_contents(p_img, "jpg", 3, NULL));
+		g_free(p_img);
+	}
+	assert(symlink(root, sym_loop) == 0);
+
+	ms_static_wall_list_init(&slist);
+	assert(ms_wall_scan_static_dir(root, &slist) == 0);
+	assert(slist.count == 56);
+	ms_static_wall_list_destroy(&slist);
+
+	/* 随机轮换不重复当前索引 */
+	assert(ms_wall_pick_random_idx(0, -1) == -1);
+	assert(ms_wall_pick_random_idx(1, 0) == 0);
+	for (i = 0; i < 32; ++i) {
+		ssize_t idx = ms_wall_pick_random_idx(5, 2);
+
+		assert(idx >= 0 && idx < 5 && idx != 2);
+	}
+
+	g_free(sym_loop);
+	g_free(sub2);
+	g_free(sub1);
+	g_free(root);
+	g_free(ini);
+}
+
+static void test_steam_we_detect_cache_and_live_scan(const char *tmp_dir)
+{
+	char *steam = g_build_filename(tmp_dir, "MockSteam", NULL);
+	char *lib2 = g_build_filename(tmp_dir, "ExtraLib", NULL);
+	char *vdf = g_build_filename(steam, "steamapps",
+				     "libraryfolders.vdf", NULL);
+	char *ws = g_build_filename(lib2, "steamapps", "workshop",
+				    "content", "431960", NULL);
+	char *assets = g_build_filename(lib2, "steamapps", "common",
+					"wallpaper_engine", "assets", NULL);
+	char *it1 = g_build_filename(ws, "1001", NULL);
+	char *it2 = g_build_filename(ws, "1002", NULL);
+	char *p1 = g_build_filename(it1, "project.json", NULL);
+	char *v1 = g_build_filename(it1, "loop.mp4", NULL);
+	char *pv1 = g_build_filename(it1, "preview.png", NULL);
+	char *p2 = g_build_filename(it2, "project.json", NULL);
+	char *pv2 = g_build_filename(it2, "preview.png", NULL);
+	char *vdf_txt;
+	const char *old_env = g_getenv("STEAM_DIR");
+	char *saved_env = old_env ? g_strdup(old_env) : NULL;
+	struct ms_config cfg;
+	struct ms_live_wall_list llist;
+	struct ms_rgb seeds[MS_SEED_COUNT];
+	double luma = 0.0;
+	bool detected = false;
+	uint64_t sig1;
+
+	assert(g_mkdir_with_parents(it1, 0755) == 0);
+	assert(g_mkdir_with_parents(assets, 0755) == 0);
+	{
+		char *vdir = g_path_get_dirname(vdf);
+
+		assert(g_mkdir_with_parents(vdir, 0755) == 0);
+		g_free(vdir);
+	}
+	vdf_txt = g_strdup_printf(
+		"\"libraryfolders\"\n{\n  \"0\" {\n    \"path\" \"%s\"\n"
+		"  }\n  \"1\" {\n    \"path\" \"%s\"\n  }\n}\n",
+		steam, lib2);
+	assert(g_file_set_contents(vdf, vdf_txt, -1, NULL));
+	g_free(vdf_txt);
+
+	assert(make_test_png(pv1, 200, 70, 50, 50, 140, 220) == 0);
+	assert(g_file_set_contents(v1, "mp4", 3, NULL));
+	/* 带 UTF-8 BOM 的 project.json 与大写 Type */
+	assert(g_file_set_contents(
+		p1,
+		"\xEF\xBB\xBF{\"title\":\"视频A\",\"type\":\"Video\","
+		"\"file\":\"loop.mp4\",\"preview\":\"preview.png\"}",
+		-1, NULL));
+
+	g_setenv("STEAM_DIR", steam, TRUE);
+	ms_config_defaults(&cfg);
+	assert(ms_wall_ensure_steam_we(&cfg, &detected) == 0);
+	assert(detected);
+	assert(strstr(cfg.steam_we_dir, "431960") != NULL);
+	assert(strstr(cfg.steam_we_assets, "assets") != NULL);
+
+	/* 第二次调用复用缓存路径，不重复执行路径检测 */
+	detected = true;
+	assert(ms_wall_ensure_steam_we(&cfg, &detected) == 0);
+	assert(!detected);
+
+	ms_live_wall_list_init(&llist);
+	assert(ms_wall_scan_live_dir(cfg.steam_we_dir, &llist) == 0);
+	assert(llist.count == 1);
+	assert(llist.items[0].type == MS_LIVE_VIDEO);
+	assert(strcmp(llist.items[0].title, "视频A") == 0);
+	assert(ms_wall_sample_live_palette(&llist.items[0],
+					   seeds, &luma) == 0);
+	sig1 = llist.dir_sig;
+
+	/* 新增第二条灰图场景壁纸：验证增量指纹变化与 schemecolor 回退 */
+	assert(g_mkdir_with_parents(it2, 0755) == 0);
+	assert(make_test_png(pv2, 128, 128, 128, 90, 90, 90) == 0);
+	assert(g_file_set_contents(
+		p2,
+		"{\"title\":\"场景B\",\"type\":\"scene\","
+		"\"file\":\"scene.json\",\"preview\":\"preview.png\","
+		"\"general\":{\"properties\":{\"schemecolor\":"
+		"{\"value\":\"0.2 0.6 0.9\"}}}}",
+		-1, NULL));
+	assert(ms_wall_scan_live_dir(cfg.steam_we_dir, &llist) == 0);
+	assert(llist.count == 2);
+	assert(llist.dir_sig != sig1);
+	assert(ms_wall_sample_live_palette(&llist.items[0],
+					   seeds, &luma) == 0);
+	assert(ms_wall_sample_live_palette(&llist.items[1],
+					   seeds, &luma) == 0);
+
+	ms_live_wall_list_destroy(&llist);
+	if (saved_env)
+		g_setenv("STEAM_DIR", saved_env, TRUE);
+	else
+		g_unsetenv("STEAM_DIR");
+	g_free(saved_env);
+	g_free(pv2);
+	g_free(p2);
+	g_free(pv1);
+	g_free(v1);
+	g_free(p1);
+	g_free(it2);
+	g_free(it1);
+	g_free(assets);
+	g_free(ws);
+	g_free(vdf);
+	g_free(lib2);
+	g_free(steam);
+}
+
+static void test_we_pkg_tex_and_shader(const char *tmp_dir)
+{
+	char *item_dir = g_build_filename(tmp_dir, "SceneItem", NULL);
+	char *assets_dir = g_build_filename(tmp_dir, "WeAssets", NULL);
+	char *sh_dir = g_build_filename(assets_dir, "shaders", NULL);
+	char *pkg_path = g_build_filename(item_dir, "scene.pkg", NULL);
+	char *inc_path = g_build_filename(sh_dir, "common.h", NULL);
+	GByteArray *pkg = g_byte_array_new();
+	GByteArray *tex = g_byte_array_new();
+	const char *v_txt =
+		"#include \"common.h\"\n"
+		"#include \"common.h\"\n"
+		"attribute vec3 a_Position;\n"
+		"attribute vec2 a_TexCoord;\n"
+		"varying vec2 v_UV;\n"
+		"uniform mat4 g_ModelViewProjectionMatrix;\n"
+		"void main() {\n"
+		"  v_UV = a_TexCoord;\n"
+		"  gl_Position = mul(vec4(a_Position, 1.0),"
+		" g_ModelViewProjectionMatrix);\n"
+		"}\n";
+	const char *f_txt =
+		"// [COMBO] {\"combo\":\"MODE\",\"default\":1}\n"
+		"varying vec2 v_UV;\n"
+		"uniform sampler2D g_Texture0;\n"
+		"uniform sampler2D g_Texture1;"
+		" // {\"combo\":\"MASK\",\"default\":\"util/noise\"}\n"
+		"uniform float g_Speed;"
+		" // {\"material\":\"speeduv\",\"default\":3.5}\n"
+		"void main() {\n"
+		"  gl_FragColor = texSample2D(g_Texture0, v_UV) * g_Speed;\n"
+		"}\n";
+	const char *n1 = "shaders/testfx.vert";
+	const char *n2 = "shaders/testfx.frag";
+	struct ms_we_vfs vfs;
+	struct ms_we_tex decoded;
+	struct ms_we_shader_result sr;
+	uint8_t *rd = NULL;
+	size_t rd_len = 0;
+	uint8_t px[16] = { 255, 0, 0, 255, 0, 255, 0, 255,
+			   0, 0, 255, 255, 255, 255, 255, 255 };
+
+	assert(g_mkdir_with_parents(item_dir, 0755) == 0);
+	assert(g_mkdir_with_parents(sh_dir, 0755) == 0);
+	assert(g_file_set_contents(inc_path, "#define WE_PI 3.14159\n",
+				   -1, NULL));
+
+	/* 构造 PKGV0022 归档（含 .vert 与 .frag 两个文件） */
+	wr_le32(pkg, 8);
+	g_byte_array_append(pkg, (const guint8 *)"PKGV0022", 8);
+	wr_le32(pkg, 2);
+	wr_le32(pkg, (uint32_t)strlen(n1));
+	g_byte_array_append(pkg, (const guint8 *)n1, (guint)strlen(n1));
+	wr_le32(pkg, 0);
+	wr_le32(pkg, (uint32_t)strlen(v_txt));
+	wr_le32(pkg, (uint32_t)strlen(n2));
+	g_byte_array_append(pkg, (const guint8 *)n2, (guint)strlen(n2));
+	wr_le32(pkg, (uint32_t)strlen(v_txt));
+	wr_le32(pkg, (uint32_t)strlen(f_txt));
+	g_byte_array_append(pkg, (const guint8 *)v_txt, (guint)strlen(v_txt));
+	g_byte_array_append(pkg, (const guint8 *)f_txt, (guint)strlen(f_txt));
+	assert(g_file_set_contents(pkg_path, (const char *)pkg->data,
+				   (gssize)pkg->len, NULL));
+	g_byte_array_unref(pkg);
+
+	assert(ms_we_vfs_open(&vfs, item_dir, assets_dir) == 0);
+	/* 拒绝目录穿越路径 */
+	assert(ms_we_vfs_read(&vfs, "../etc/passwd", &rd, &rd_len) == -EINVAL);
+	assert(ms_we_vfs_read(&vfs, "shaders/common.h", &rd, &rd_len) == 0);
+	assert(strstr((const char *)rd, "WE_PI") != NULL);
+	free(rd);
+
+	/* 着色器展开、重复 include 去重、注解提取与 GLSL 330 转译 */
+	assert(ms_we_shader_build(&vfs, "testfx", NULL, &sr) == 0);
+	assert(strstr(sr.vert_src, "#version 330 core") != NULL);
+	assert(strstr(sr.vert_src, "in vec3 a_Position;") != NULL);
+	assert(strstr(sr.vert_src, "out vec2 v_UV;") != NULL);
+	assert(strstr(sr.frag_src, "in vec2 v_UV;") != NULL);
+	assert(strstr(sr.frag_src, "ms_FragColor =") != NULL);
+	assert(strstr(sr.frag_src, "#define MODE 1") != NULL);
+	assert(strstr(sr.frag_src, "#define MASK 1") != NULL);
+	assert(strcmp(sr.tex_defaults[1], "util/noise") == 0);
+	assert(sr.bind_cnt == 1);
+	assert(strcmp(sr.binds[0].mat_key, "speeduv") == 0);
+	assert(sr.binds[0].def[0] > 3.4f && sr.binds[0].def[0] < 3.6f);
+	ms_we_shader_result_destroy(&sr);
+	ms_we_vfs_close(&vfs);
+
+	/* 构造 TEXV0005 / TEXI0001 / TEXB0004 (2x2 RGBA8) 并验证解码 */
+	g_byte_array_append(tex, (const guint8 *)"TEXV0005\0", 9);
+	g_byte_array_append(tex, (const guint8 *)"TEXI0001\0", 9);
+	wr_le32(tex, MS_WE_TEX_RGBA8);
+	wr_le32(tex, MS_WE_TEX_FLAG_CLAMP);
+	wr_le32(tex, 2);
+	wr_le32(tex, 2);
+	wr_le32(tex, 2);
+	wr_le32(tex, 2);
+	wr_le32(tex, 0);
+	g_byte_array_append(tex, (const guint8 *)"TEXB0004\0", 9);
+	wr_le32(tex, 1);
+	wr_le32(tex, UINT32_MAX);
+	wr_le32(tex, 0);
+	wr_le32(tex, 1);
+	wr_le32(tex, 2);
+	wr_le32(tex, 2);
+	wr_le32(tex, 0);
+	wr_le32(tex, 16);
+	wr_le32(tex, 16);
+	g_byte_array_append(tex, px, 16);
+
+	assert(ms_we_tex_decode(tex->data, tex->len, &decoded) == 0);
+	assert(decoded.fmt == MS_WE_TEX_RGBA8);
+	assert(decoded.tex_w == 2 && decoded.tex_h == 2);
+	assert(decoded.data_size == 16);
+	assert(memcmp(decoded.data, px, 16) == 0);
+	ms_we_tex_destroy(&decoded);
+	g_byte_array_unref(tex);
+
+	g_free(inc_path);
+	g_free(pkg_path);
+	g_free(sh_dir);
+	g_free(assets_dir);
+	g_free(item_dir);
+}
+
+static void wr_le16(GByteArray *arr, uint16_t v)
+{
+	uint8_t b[2] = { (uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF) };
+
+	g_byte_array_append(arr, b, 2);
+}
+
+static void wr_f32(GByteArray *arr, float v)
+{
+	uint8_t b[4];
+
+	memcpy(b, &v, 4);
+	g_byte_array_append(arr, b, 4);
+}
+
+static void test_we_puppet_parse_and_eval(const char *tmp_dir)
+{
+	char *item_dir = g_build_filename(tmp_dir, "PuppetItem", NULL);
+	char *mdir = g_build_filename(item_dir, "models", NULL);
+	char *mpath = g_build_filename(mdir, "hero_puppet.mdl", NULL);
+	GByteArray *mdl = g_byte_array_new();
+	struct ms_we_vfs vfs;
+	struct ms_we_puppet *p;
+	float att[16];
+	float bind[16] = { 1, 0, 0, 0, 0, 1, 0, 0,
+			   0, 0, 1, 0, 70.0f, 188.0f, 0, 1 };
+	float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0,
+			    0, 0, 1, 0, 0, 0, 0, 1 };
+	uint32_t mdls_end_pos;
+	uint32_t mdat_end_pos;
+	uint32_t mdla_end_pos;
+	uint32_t v;
+	uint8_t zero80[80] = { 0 };
+	uint8_t z0 = 0;
+
+	assert(g_mkdir_with_parents(mdir, 0755) == 0);
+
+	/* 构造最小 MDLV0023 + MDLS0004 + MDAT0001 + MDLA0006 骨骼模型 */
+	g_byte_array_append(mdl, (const guint8 *)"MDLV0023\0", 9);
+	wr_le32(mdl, 25165833);
+	wr_le32(mdl, 1);
+	wr_le32(mdl, 1);
+	g_byte_array_append(mdl, (const guint8 *)"materials/h.json\0", 17);
+	for (v = 0; v < 7; ++v)
+		wr_le32(mdl, 0);
+	wr_le32(mdl, 0x0180000fU);
+	wr_le32(mdl, 240); /* 3 顶点 x 80B */
+	for (v = 0; v < 3; ++v)
+		g_byte_array_append(mdl, zero80, 80);
+	wr_le32(mdl, 6); /* 1 三角形 x 3 uint16 */
+	wr_le16(mdl, 0);
+	wr_le16(mdl, 1);
+	wr_le16(mdl, 2);
+	g_byte_array_append(mdl, &z0, 1); /* has_alt = 0 */
+	g_byte_array_append(mdl, &z0, 1); /* has_sub = 0 */
+	wr_le32(mdl, 0); /* nmasks = 0 */
+
+	/* MDLS0004：1 块根骨骼（平移 70, 188） */
+	g_byte_array_append(mdl, (const guint8 *)"MDLS0004\0", 9);
+	mdls_end_pos = mdl->len;
+	wr_le32(mdl, 0);
+	wr_le32(mdl, 1);
+	g_byte_array_append(mdl, &z0, 1); /* 空骨骼名 */
+	wr_le32(mdl, 1);
+	wr_le32(mdl, UINT32_MAX); /* parent = -1 */
+	wr_le32(mdl, 64);
+	for (v = 0; v < 16; ++v)
+		wr_f32(mdl, bind[v]);
+	g_byte_array_append(mdl, (const guint8 *)"{}\0", 3);
+	memcpy(mdl->data + mdls_end_pos, &mdl->len, 4);
+
+	/* MDAT0001：1 个名为 "Attachment" 的挂点绑定到 bone[0] */
+	g_byte_array_append(mdl, (const guint8 *)"MDAT0001\0", 9);
+	mdat_end_pos = mdl->len;
+	wr_le32(mdl, 0);
+	wr_le16(mdl, 1);
+	wr_le16(mdl, 0);
+	g_byte_array_append(mdl, (const guint8 *)"Attachment\0", 11);
+	for (v = 0; v < 16; ++v)
+		wr_f32(mdl, ident[v]);
+	memcpy(mdl->data + mdat_end_pos, &mdl->len, 4);
+
+	/* MDLA0006：2 帧循环动画（70->90, 188->208） */
+	g_byte_array_append(mdl, (const guint8 *)"MDLA0006\0", 9);
+	mdla_end_pos = mdl->len;
+	wr_le32(mdl, 0);
+	wr_le32(mdl, 1);
+	wr_le32(mdl, 166);
+	wr_le32(mdl, 0);
+	g_byte_array_append(mdl, (const guint8 *)"anim1\0", 6);
+	g_byte_array_append(mdl, (const guint8 *)"loop\0", 5);
+	wr_f32(mdl, 10.0f); /* 10 fps */
+	wr_le32(mdl, 1); /* nframes = 1 -> 2 帧 */
+	wr_le32(mdl, 0);
+	wr_le32(mdl, 1); /* nbones = 1 */
+	wr_le32(mdl, 0);
+	wr_le32(mdl, 72); /* 2 x 36B */
+	wr_f32(mdl, 70.0f); wr_f32(mdl, 188.0f); wr_f32(mdl, 0.0f);
+	wr_f32(mdl, 0.0f);  wr_f32(mdl, 0.0f);   wr_f32(mdl, 0.0f);
+	wr_f32(mdl, 1.0f);  wr_f32(mdl, 1.0f);   wr_f32(mdl, 1.0f);
+	wr_f32(mdl, 90.0f); wr_f32(mdl, 208.0f); wr_f32(mdl, 0.0f);
+	wr_f32(mdl, 0.0f);  wr_f32(mdl, 0.0f);   wr_f32(mdl, 0.0f);
+	wr_f32(mdl, 1.0f);  wr_f32(mdl, 1.0f);   wr_f32(mdl, 1.0f);
+	memcpy(mdl->data + mdla_end_pos, &mdl->len, 4);
+
+	assert(g_file_set_contents(mpath, (const char *)mdl->data,
+				   (gssize)mdl->len, NULL));
+	g_byte_array_unref(mdl);
+
+	assert(ms_we_vfs_open(&vfs, item_dir, NULL) == 0);
+	p = ms_we_puppet_parse(&vfs, "models/hero_puppet.mdl");
+	assert(p != NULL);
+	/* 静态绑定态挂点坐标应为 (70, 188) */
+	ms_we_puppet_eval(p, 0.0f, 166, 1.0f, false);
+	assert(ms_we_puppet_attachment_mat(p, "Attachment", att));
+	assert(att[12] > 69.9f && att[12] < 70.1f);
+	assert(att[13] > 187.9f && att[13] < 188.1f);
+	/* 动画播至 0.05s（半帧）时应线性插值到 (80, 198) */
+	ms_we_puppet_eval(p, 0.05f, 166, 1.0f, true);
+	assert(ms_we_puppet_attachment_mat(p, "Attachment", att));
+	assert(att[12] > 79.5f && att[12] < 80.5f);
+	assert(att[13] > 197.5f && att[13] < 198.5f);
+	assert(!ms_we_puppet_attachment_mat(p, "MissingAtt", att));
+
+	ms_we_puppet_destroy(p);
+	ms_we_vfs_close(&vfs);
+	g_free(mpath);
+	g_free(mdir);
+	g_free(item_dir);
+}
+
+static void test_we_particles_physics(const char *tmp_dir)
+{
+	char *item_dir = g_build_filename(tmp_dir, "we-part-test", NULL);
+	char *pdir = g_build_filename(item_dir, "particles", NULL);
+	char *leaf_p = g_build_filename(pdir, "leaf.json", NULL);
+	char *mouse_p = g_build_filename(pdir, "mouse_trail.json", NULL);
+	/* 模拟 leaves5：flags=4 透视、offset=3 的连贯下吹湍流风与随机单帧 */
+	const char *leaf_json =
+		"{"
+		"\"flags\":4,\"maxcount\":40,\"starttime\":1.0,"
+		"\"animationmode\":\"randomframe\",\"sequencemultiplier\":3,"
+		"\"emitter\":[{\"name\":\"sphererandom\",\"rate\":20,"
+		"\"directions\":\"1 0.1 1\",\"distancemax\":500}],"
+		"\"initializer\":["
+		"{\"name\":\"lifetimerandom\",\"min\":8,\"max\":10},"
+		"{\"name\":\"sizerandom\",\"min\":20,\"max\":50,"
+		"\"exponent\":2},"
+		"{\"name\":\"velocityrandom\",\"min\":\"-100 -100 0\","
+		"\"max\":\"-50 -15 0\"},"
+		"{\"name\":\"turbulentvelocityrandom\",\"offset\":3,"
+		"\"scale\":0.5,\"speedmin\":35,\"speedmax\":100},"
+		"{\"name\":\"rotationrandom\"},"
+		"{\"name\":\"angularvelocityrandom\",\"min\":\"-5 -5 -5\","
+		"\"max\":\"5 5 5\"}"
+		"],"
+		"\"operator\":["
+		"{\"name\":\"movement\"},"
+		"{\"name\":\"alphafade\",\"fadeintime\":0.5},"
+		"{\"name\":\"angularmovement\"},"
+		"{\"name\":\"turbulence\",\"scale\":0.01,\"speedmin\":10,"
+		"\"speedmax\":20}"
+		"],"
+		"\"renderer\":[{\"name\":\"sprite\"}]"
+		"}";
+	/* 模拟绑定鼠标光标的轨迹粒子，桌面无光标时应保持 0 存活 */
+	const char *mouse_json =
+		"{"
+		"\"maxcount\":32,\"starttime\":1.0,"
+		"\"controlpoint\":[{\"id\":0,\"flags\":1,"
+		"\"offset\":\"0 0 0\"}],"
+		"\"emitter\":[{\"name\":\"sphererandom\",\"rate\":32}],"
+		"\"initializer\":[{\"name\":\"lifetimerandom\","
+		"\"min\":1,\"max\":1}],"
+		"\"operator\":[{\"name\":\"movement\"}],"
+		"\"renderer\":[{\"name\":\"rope\"}]"
+		"}";
+	struct ms_we_vfs vfs;
+	struct ms_we_particle_ov ov;
+	struct ms_we_emitter *em;
+	struct ms_we_emitter *me;
+	float vel[3] = { 0 };
+	int step;
+
+	assert(g_mkdir_with_parents(pdir, 0755) == 0);
+	assert(g_file_set_contents(leaf_p, leaf_json, -1, NULL));
+	assert(g_file_set_contents(mouse_p, mouse_json, -1, NULL));
+	assert(ms_we_vfs_open(&vfs, item_dir, NULL) == 0);
+
+	ms_we_particle_ov_defaults(&ov);
+	em = ms_we_emitter_create(&vfs, "particles/leaf.json", &ov);
+	assert(em != NULL);
+	assert(ms_we_emitter_is_perspective(em));
+	assert(ms_we_emitter_live_count(em) > 0);
+	/* 预热后落叶初速度应一致向下（vy < 0），不会 360° 乱飞 */
+	assert(ms_we_emitter_sample_vel(em, vel));
+	assert(vel[1] < -10.0f);
+	for (step = 0; step < 10; ++step)
+		ms_we_emitter_step_cpu(em, 0.016f);
+	assert(ms_we_emitter_live_count(em) > 0);
+	ms_we_emitter_destroy(em);
+
+	me = ms_we_emitter_create(&vfs, "particles/mouse_trail.json", &ov);
+	assert(me != NULL);
+	assert(!ms_we_emitter_is_perspective(me));
+	assert(ms_we_emitter_live_count(me) == 0);
+	ms_we_emitter_step_cpu(me, 0.05f);
+	assert(ms_we_emitter_live_count(me) == 0);
+	ms_we_emitter_destroy(me);
+
+	ms_we_vfs_close(&vfs);
+	g_free(mouse_p);
+	g_free(leaf_p);
+	g_free(pdir);
+	g_free(item_dir);
+}
+
+static void test_sys_audio_net_bt_and_niri_ext(const char *tmp_dir)
+{
+	const char *wp_txt =
+		"PipeWire 'pipewire-0' [1.6.12]\n"
+		"Audio\n"
+		" ├─ Devices:\n"
+		" │      44. HDMI Audio [alsa]\n"
+		" │\n"
+		" ├─ Sinks:\n"
+		" │      52. HDMI [Radeon RX 590] [Q240Z] [vol: 0.30]\n"
+		" │  *   53. 内置音频 模拟立体声        [vol: 0.80]\n"
+		" │      55. USB 耳机 [vol: 1.20 MUTED]\n"
+		" │\n"
+		" ├─ Sources:\n"
+		" │  *   54. 内置音频 模拟立体声        [vol: 0.47]\n"
+		" │      56. USB 电容麦 [vol: 0.95 MUTED]\n"
+		" │\n"
+		" └─ Streams:\n"
+		"Video\n"
+		" ├─ Sinks:\n"
+		" │      99. ShouldIgnore [vol: 1.00]\n";
+	struct ms_audio_snapshot aud;
+	struct ms_sys_status st;
+	struct ms_config cfg;
+	struct ms_palette pal;
+	char *niri_dir = g_build_filename(tmp_dir, "niri-ext", NULL);
+	char *kdl_path = g_build_filename(niri_dir, "niri/material-shell.kdl",
+					  NULL);
+	char *ini_path = g_build_filename(tmp_dir, "sys-ext.ini", NULL);
+	char *kdl_txt = NULL;
+
+	assert(ms_sys_parse_wpctl_status(wp_txt, &aud) == 0);
+	assert(aud.available);
+	assert(aud.sink_cnt == 3);
+	assert(aud.sinks[0].id == 52 && !aud.sinks[0].is_default);
+	assert(strcmp(aud.sinks[0].name, "HDMI [Radeon RX 590] [Q240Z]") == 0);
+	assert(aud.sinks[0].vol_pct == 30 && !aud.sinks[0].muted);
+	assert(aud.sinks[1].id == 53 && aud.sinks[1].is_default);
+	assert(strcmp(aud.sinks[1].name, "内置音频 模拟立体声") == 0);
+	assert(aud.sinks[1].vol_pct == 80 && !aud.sinks[1].muted);
+	assert(aud.sinks[2].id == 55 && aud.sinks[2].vol_pct == 120 &&
+	       aud.sinks[2].muted);
+	assert(aud.source_cnt == 2);
+	assert(aud.sources[0].id == 54 && aud.sources[0].is_default &&
+	       aud.sources[0].vol_pct == 47 && !aud.sources[0].muted);
+	assert(aud.sources[1].id == 56 && aud.sources[1].muted &&
+	       aud.sources[1].vol_pct == 95);
+
+	memset(&st, 0, sizeof(st));
+	ms_sys_parse_nmcli_status(
+		"enp5s0:ethernet:connected\nwlan0:wifi:disconnected\n",
+		"有线连接 1:802-3-ethernet:enp5s0\nlo:loopback:lo\n",
+		"enabled\n", &st);
+	assert(st.has_wifi && st.wifi_enabled);
+	assert(strstr(st.net_summary, "有线连接 1 (enp5s0)") != NULL);
+	assert(strstr(st.net_summary, "loopback") == NULL);
+
+	ms_sys_parse_bt_show("Controller AA:BB:CC\n\tAlias: Fedora-BT\n"
+			     "\tPowered: yes\n", &st);
+	assert(st.bt_powered);
+	assert(strcmp(st.bt_summary, "Fedora-BT") == 0);
+
+	/* 验证新增 Niri 聚焦与居中配置落盘及 KDL 输出 */
+	ms_config_defaults(&cfg);
+	cfg.module_flags |= MS_MOD_FOCUS_MOUSE | MS_MOD_WARP_MOUSE;
+	cfg.win_center_col = MS_CENTER_OVERFLOW;
+	assert(ms_config_save_to(ini_path, &cfg) == 0);
+	ms_config_defaults(&cfg);
+	assert(ms_config_load_from(ini_path, &cfg) == 0);
+	assert((cfg.module_flags & MS_MOD_FOCUS_MOUSE) != 0);
+	assert((cfg.module_flags & MS_MOD_WARP_MOUSE) != 0);
+	assert(cfg.win_center_col == MS_CENTER_OVERFLOW);
+
+	ms_palette_generate(&cfg, &pal);
+	assert(ms_render_all_to(niri_dir, &cfg, &pal) == 0);
+	assert(g_file_get_contents(kdl_path, &kdl_txt, NULL, NULL));
+	assert(strstr(kdl_txt, "warp-mouse-to-focus") != NULL);
+	assert(strstr(kdl_txt, "focus-follows-mouse") != NULL);
+	assert(strstr(kdl_txt, "center-focused-column \"on-overflow\"") !=
+	       NULL);
+	g_free(kdl_txt);
+	g_free(ini_path);
+	g_free(kdl_path);
+	g_free(niri_dir);
+}
+
+static void test_resolution_locale_and_safety(const char *tmp_dir)
+{
+	int w = 0;
+	int h = 0;
+	char buf[32];
+	float fv[4];
+	GByteArray *bad_tex;
+	struct ms_we_tex dec;
+	struct ms_config cfg;
+	struct ms_palette pal;
+	char *out_dir = g_build_filename(tmp_dir, "hidpi-kdl", NULL);
+	char *kdl_path = g_build_filename(out_dir, "niri/material-shell.kdl",
+					  NULL);
+	char *css_path = g_build_filename(out_dir, "waybar/colors.css", NULL);
+	char *mako_path = g_build_filename(out_dir, "mako/config", NULL);
+	char *txt = NULL;
+	static const uint8_t half_px[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+	/* 1. 多分辨率/竖屏/带鱼屏/8K 等比 FBO 尺寸适配（绝不畸变） */
+	ms_fit_fbo_size(1920, 1080, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 1920 && h == 1080);
+	ms_fit_fbo_size(2560, 1440, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 2560 && h == 1440);
+	ms_fit_fbo_size(3840, 2160, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 3840 && h == 2160);
+	ms_fit_fbo_size(3440, 1440, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 3440 && h == 1440);
+	ms_fit_fbo_size(1080, 1920, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 1080 && h == 1920);
+	ms_fit_fbo_size(1440, 2560, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 1440 && h == 2560);
+	ms_fit_fbo_size(7680, 4320, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 3840 && h == 2160);
+	ms_fit_fbo_size(5120, 1440, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w == 3840 && h == 1080);
+	ms_fit_fbo_size(2160, 3840, 1920, 1920LL * 1080LL, &w, &h);
+	assert(w == 1080 && h == 1920);
+	ms_fit_fbo_size(0, -10, 3840, 3840LL * 2160LL, &w, &h);
+	assert(w >= 16 && h >= 16);
+
+	/* 2. 免疫 LC_NUMERIC 的定点小数格式化与解析 */
+	assert(strcmp(ms_ascii_fmt_double(buf, sizeof(buf), "%.2f", 1.25),
+		      "1.25") == 0);
+	assert(strcmp(ms_ascii_fmt_double(buf, sizeof(buf), "%.3f", 0.5),
+		      "0.500") == 0);
+	assert(strcmp(ms_ascii_fmt_double(buf, sizeof(buf), "%.2f", -0.75),
+		      "-0.75") == 0);
+	assert(ms_parse_ascii_floats("0.5 1.25 -3.75", fv, 4) == 3);
+	assert(fv[0] > 0.49f && fv[0] < 0.51f);
+	assert(fv[1] > 1.24f && fv[1] < 1.26f);
+	assert(fv[2] < -3.74f && fv[2] > -3.76f);
+	assert(ms_parse_ascii_floats(NULL, fv, 4) == 0);
+	assert(ms_parse_ascii_floats("invalid", fv, 4) == 0);
+
+	ms_config_defaults(&cfg);
+	snprintf(cfg.disp_output, sizeof(cfg.disp_output), "%s", "DP-1");
+	snprintf(cfg.disp_mode, sizeof(cfg.disp_mode), "%s",
+		 "2560x1440@144.000");
+	cfg.disp_scale = 1.5;
+	ms_palette_generate(&cfg, &pal);
+	assert(ms_render_all_to(out_dir, &cfg, &pal) == 0);
+	assert(g_file_get_contents(kdl_path, &txt, NULL, NULL));
+	assert(strstr(txt, "output \"DP-1\"") != NULL);
+	assert(strstr(txt, "mode \"2560x1440@144.000\"") != NULL);
+	assert(strstr(txt, "scale 1.50") != NULL);
+	assert(strstr(txt, "proportion 0.50;") != NULL);
+	g_clear_pointer(&txt, g_free);
+	assert(g_file_get_contents(css_path, &txt, NULL, NULL));
+	assert(strstr(txt, "rgba(") != NULL);
+	g_clear_pointer(&txt, g_free);
+	assert(g_file_get_contents(mako_path, &txt, NULL, NULL));
+	{
+		const char *p_hi = strstr(txt, "[urgency=high]");
+		const char *p_dnd = strstr(txt, "[mode=do-not-disturb]");
+
+		assert(p_hi != NULL && p_dnd != NULL && p_dnd > p_hi);
+	}
+	g_clear_pointer(&txt, g_free);
+
+	/* 3. 纹理上传字节边界与截断 .tex 拦截 */
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_RGBA8, 4, 4) == 64);
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_RG8, 4, 4) == 32);
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_R8, 4, 4) == 16);
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_DXT1, 5, 5) == 32);
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_DXT5, 5, 5) == 64);
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_RGBA8, 0, 10) == 0);
+	assert(ms_we_tex_min_bytes(MS_WE_TEX_RGBA8,
+				   0x40000000u, 0x40000000u) == 0);
+
+	/* 构造仅 8 字节载荷的 2x2 RGBA8（实际需 16 字节），必须被拦截 */
+	bad_tex = g_byte_array_new();
+	g_byte_array_append(bad_tex, (const guint8 *)"TEXV0005\0", 9);
+	g_byte_array_append(bad_tex, (const guint8 *)"TEXI0001\0", 9);
+	wr_le32(bad_tex, MS_WE_TEX_RGBA8);
+	wr_le32(bad_tex, 0);
+	wr_le32(bad_tex, 2);
+	wr_le32(bad_tex, 2);
+	wr_le32(bad_tex, 2);
+	wr_le32(bad_tex, 2);
+	wr_le32(bad_tex, 0);
+	g_byte_array_append(bad_tex, (const guint8 *)"TEXB0004\0", 9);
+	wr_le32(bad_tex, 1);
+	wr_le32(bad_tex, UINT32_MAX);
+	wr_le32(bad_tex, 0);
+	wr_le32(bad_tex, 1);
+	wr_le32(bad_tex, 2);
+	wr_le32(bad_tex, 2);
+	wr_le32(bad_tex, 0);
+	wr_le32(bad_tex, 8);
+	wr_le32(bad_tex, 8);
+	g_byte_array_append(bad_tex, half_px, sizeof(half_px));
+	memset(&dec, 0, sizeof(dec));
+	assert(ms_we_tex_decode(bad_tex->data, bad_tex->len, &dec) == -EBADMSG);
+	g_byte_array_unref(bad_tex);
+
+	g_free(mako_path);
+	g_free(css_path);
+	g_free(kdl_path);
+	g_free(out_dir);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/material-shell-test-XXXXXX";
@@ -2053,6 +2821,13 @@ int main(void)
 	test_panel_core_notif_clip_devices(tmp_dir);
 	test_dock_mode_and_winkey_fsm(tmp_dir);
 	test_self_exe_deleted_strip(tmp_dir);
+	test_wallpaper_config_and_static_scan(tmp_dir);
+	test_steam_we_detect_cache_and_live_scan(tmp_dir);
+	test_we_pkg_tex_and_shader(tmp_dir);
+	test_we_puppet_parse_and_eval(tmp_dir);
+	test_we_particles_physics(tmp_dir);
+	test_sys_audio_net_bt_and_niri_ext(tmp_dir);
+	test_resolution_locale_and_safety(tmp_dir);
 	rm_tree(tmp_dir);
 	printf("ALL material-shell core tests PASSED!\n");
 	return 0;

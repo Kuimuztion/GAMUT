@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * shell_daemon.c - Material Shell 单进程常驻统一壳层守护 (--shell-daemon)
+ *
+ * 架构设计：将 Dock 任务栏、日历弹窗、应用启动器、左上角快捷面板、Niri 工作区
+ * 紧缩线程、Wayland Gamma 护眼线程、应用图标巡检与定时换壁纸整合至单一 GTK4
+ * 进程内，全局仅共享一份 CSS Provider 与 settings.ini 文件监视器，大幅降低常驻
+ * 内存并实现毫秒级浮层弹出与互斥收起。
+ * 通信接口：
+ *   - Unix 套接字 ($XDG_RUNTIME_DIR/material-shell-daemon.sock) 接收控制命令。
+ *   - SIGUSR1 / SIGHUP / SIGUSR2 与自管道 SIGRTMIN+1..4 供 Waybar 直呼。
+ */
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
@@ -24,14 +35,22 @@
 #include "shell_ipc.h"
 #include "sys_ctrl.h"
 #include "theme_css.h"
+#include "wall_lib.h"
 
 #define SHELL_DAEMON_APP_ID	MS_APP_ID ".daemon"
 #define RELOAD_DEBOUNCE_MS	45U
 #define ICON_BOOT_DELAY_MS	1500U
 #define IPC_WAIT_US		50000
 
+/* 自管道写端 fd：信号处理函数仅通过 async-signal-safe write() 唤醒主循环 */
 static volatile sig_atomic_t g_rt_pipe_wr = -1;
 
+/*
+ * struct shell_daemon_state - 统一壳层守护的全局运行态（仅 GTK 主线程访问）
+ *
+ * 各子模块（dock/cal/launcher/panel）共享同一 GtkApplication 与 CSS Provider；
+ * 后台线程（niri_ws/gamma/icon_w）在 cleanup_daemon_state 中按逆序安全回收。
+ */
 struct shell_daemon_state {
 	GtkApplication			*app;
 	GtkCssProvider			*css;
@@ -53,6 +72,9 @@ struct shell_daemon_state {
 	guint				sig_int;
 	guint				reload_id;
 	guint				icon_boot_id;
+	guint				wall_rot_id;
+	bool				wall_rot_on;
+	int				wall_rot_min;
 	bool				auto_apply_icons;
 	bool				cleaned_up;
 	char				sock_path[MS_PATH_MAX];
@@ -61,6 +83,7 @@ struct shell_daemon_state {
 	struct ms_palette		pal;
 };
 
+/* 浮层互斥原则：弹出日历/启动器/快捷面板任一组件时先收起其余浮层防遮挡 */
 static void toggle_calendar(struct shell_daemon_state *st)
 {
 	if (ms_launcher_daemon_visible(st->launcher))
@@ -88,6 +111,12 @@ static void toggle_panel(struct shell_daemon_state *st, enum ms_panel_tab tab)
 	ms_panel_daemon_toggle(st->panel, tab);
 }
 
+/*
+ * on_rt_panel_sig - 实时信号处理函数（仅写入单字节事件码到自管道）
+ *
+ * 严禁在信号上下文直接操作 GTK/GLib；事件码约定：
+ *   1=通知面板, 2=剪贴板面板, 3=设备面板, 4=切换 Dock 显隐。
+ */
 static void on_rt_panel_sig(int sig)
 {
 	int fd = g_rt_pipe_wr;
@@ -193,6 +222,42 @@ static void teardown_rt_panel_signals(struct shell_daemon_state *st)
 	}
 }
 
+static gboolean on_wall_rotate_tick(gpointer data)
+{
+	struct shell_daemon_state *st = data;
+
+	if (st->cleaned_up)
+		return G_SOURCE_REMOVE;
+	ms_config_load(&st->cfg);
+	if (!st->cfg.wall_auto_rotate) {
+		st->wall_rot_id = 0;
+		st->wall_rot_on = false;
+		return G_SOURCE_REMOVE;
+	}
+	ms_wall_rotate_once(&st->cfg, &st->pal, true);
+	ms_trim_heap();
+	return G_SOURCE_CONTINUE;
+}
+
+static void sync_wall_rotate_timer(struct shell_daemon_state *st)
+{
+	int mins = ms_wall_rotate_minutes_valid(st->cfg.wall_rotate_min);
+	bool want = st->cfg.wall_auto_rotate;
+
+	if (want == st->wall_rot_on && mins == st->wall_rot_min &&
+	    (!want || st->wall_rot_id != 0))
+		return;
+	if (st->wall_rot_id) {
+		g_source_remove(st->wall_rot_id);
+		st->wall_rot_id = 0;
+	}
+	st->wall_rot_on = want;
+	st->wall_rot_min = mins;
+	if (want && !st->cleaned_up)
+		st->wall_rot_id = g_timeout_add_seconds(
+			(guint)(mins * 60), on_wall_rotate_tick, st);
+}
+
 static gboolean apply_reload_cb(gpointer data)
 {
 	struct shell_daemon_state *st = data;
@@ -211,6 +276,8 @@ static gboolean apply_reload_cb(gpointer data)
 	ms_panel_daemon_reload(st->panel, &st->cfg, &st->pal);
 	ms_sys_gamma_worker_reload(st->gamma);
 	ms_icon_watcher_update_cfg(st->icon_w, &st->cfg, &st->pal);
+	sync_wall_rotate_timer(st);
+	ms_trim_heap();
 	return G_SOURCE_REMOVE;
 }
 
@@ -296,6 +363,11 @@ static const char *dispatch_ipc_cmd(struct shell_daemon_state *st,
 	if (strcmp(cmd, "icons") == 0) {
 		ms_icon_watcher_reload_verified(st->icon_w);
 		ms_dock_refresh_icons(st->dock);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "wall:rotate") == 0) {
+		ms_config_load(&st->cfg);
+		ms_wall_rotate_once(&st->cfg, &st->pal, true);
 		return "ok\n";
 	}
 	if (strcmp(cmd, "quit") == 0) {
@@ -401,6 +473,10 @@ static void clear_signal_sources(struct shell_daemon_state *st)
 		g_source_remove(st->icon_boot_id);
 		st->icon_boot_id = 0;
 	}
+	if (st->wall_rot_id) {
+		g_source_remove(st->wall_rot_id);
+		st->wall_rot_id = 0;
+	}
 	if (st->sig_usr1) {
 		g_source_remove(st->sig_usr1);
 		st->sig_usr1 = 0;
@@ -496,6 +572,12 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 	st->gamma = ms_sys_gamma_worker_start();
 	st->icon_boot_id = g_timeout_add(ICON_BOOT_DELAY_MS,
 					 on_icon_boot_cb, st);
+	if (st->cfg.wall_kind == MS_WALL_LIVE &&
+	    st->cfg.live_wallpaper[0] != '\0' &&
+	    (st->cfg.module_flags & MS_MOD_APPLY_WALL) &&
+	    !ms_wall_daemon_is_running())
+		ms_wall_daemon_apply_live(&st->cfg);
+	sync_wall_rotate_timer(st);
 
 	start_ipc_server(st);
 	save_daemon_pid(st);

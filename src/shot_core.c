@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * shot_core.c - 原生 Wayland wlr-screencopy 零外部工具截屏与像素管线
+ *
+ * 核心能力：
+ *   1. 直连 Wayland 合成器绑定 zwlr_screencopy_manager_v1，通过 memfd 共享内存
+ *      完成静默帧抓取（不弹窗、不抢焦点、不打断悬停浮层）。
+ *   2. 统一将合成器可能返回的 8 种 32-bit wl_shm 像素布局与 Y_INVERT 倒置行序
+ *      归一化为非透明 ARGB32 (0xFFRRGGBB)，支持拖拽映射、裁剪与 PNG 落盘。
+ */
 #define _GNU_SOURCE
 #include <cairo.h>
 #include <errno.h>
@@ -19,6 +28,7 @@
 #include "shot_core.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
+/* Wayland 输出节点元数据：用于在多屏环境下按连接器名精准定位目标屏 */
 struct wl_out_item {
 	struct wl_output	*output;
 	uint32_t		global_name;
@@ -26,6 +36,7 @@ struct wl_out_item {
 	char			name[64];
 };
 
+/* 单次 Wayland screencopy 协议往返上下文（栈上创建、抓取结束后立即销毁） */
 struct shot_wl_ctx {
 	struct wl_display			*display;
 	struct wl_registry			*registry;
@@ -76,6 +87,12 @@ static bool shm_format_supported(uint32_t fmt)
 	}
 }
 
+/*
+ * pixel_to_argb32 - 将小端主存中的 32 位 wl_shm 像素转换为 0xFFRRGGBB
+ *
+ * 强制置 Alpha 为 0xFF：部分合成器 XRGB/XBGR 缓冲的未使用高位字节含随机脏值，
+ * 若直接写入 Cairo/PNG 会出现局部半透明或全黑伪影。
+ */
 static uint32_t pixel_to_argb32(uint32_t px, uint32_t fmt)
 {
 	uint32_t r;
@@ -483,6 +500,13 @@ static void cleanup_wl_ctx(struct shot_wl_ctx *ctx)
 		wl_display_disconnect(ctx->display);
 }
 
+/*
+ * ms_shot_capture_output - 经 wlr-screencopy 协议同步抓取当前聚焦显示器原始帧
+ *
+ * 建立独立的轻量 wl_display 连接（零 GTK 依赖，毫秒级完成）：通过两次
+ * roundtrip 收集全部 wl_output 名称与缩放比，锁定 Niri 当前聚焦显示器发起
+ * SHM 截帧，随后根据 y_invert 标志与像素格式统一转换为 Cairo 兼容 ARGB32。
+ */
 int ms_shot_capture_output(bool overlay_cursor, struct ms_shot_image *out)
 {
 	struct shot_wl_ctx ctx;
@@ -555,6 +579,13 @@ static int clamp_i(long v, int lo, int hi)
 	return (int)v;
 }
 
+/*
+ * ms_shot_calc_crop - 将逻辑画布拖拽框按比例映射并钳制到物理像素矩形
+ *
+ * 允许任意方向拖拽（从右下往左上亦可），过滤小于 MS_SHOT_MIN_DRAG_PX 的误触；
+ * 使用 buf_w/area_w 直接换算而非整型 scale 乘法，兼容小数倍（如 1.25x/1.5x）
+ * HiDPI 缩放而不产生边缘越界。
+ */
 bool ms_shot_calc_crop(const struct ms_shot_drag *drag, int buf_w, int buf_h,
 		       struct ms_shot_rect *out)
 {
@@ -689,6 +720,11 @@ int ms_shot_make_path(const char *dir, char *out, size_t cap)
 	return -EEXIST;
 }
 
+/*
+ * ms_shot_save_png - 通过同目录临时文件 + rename() 原子写出截屏 PNG
+ *
+ * 避免剪贴板读取进程或文件管理器在写入半途中读到截断的损坏 PNG。
+ */
 int ms_shot_save_png(const struct ms_shot_image *img, const char *path)
 {
 	cairo_surface_t *surf;

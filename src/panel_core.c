@@ -1,9 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 Kuimuztion */
+/*
+ * panel_core.c - 左上角快捷面板纯数据后端（通知历史 / 剪贴板历史 / 磁盘与 USB）
+ *
+ * 数据与持久化模型（零 GTK 依赖，支持独立单元测试）：
+ *   1. 通知历史：解析 `makoctl history` 与 D-Bus 拦截事件，置顶合并去重，上限
+ *      MS_NOTIF_MAX_ITEMS (120) 条并持久化到 notif-history.ini。
+ *   2. 剪贴板历史：以 64 位 FNV-1a 哈希去重，支持置顶、文本 (<=256 KiB)
+ *      与独立 PNG 图片落盘，淘汰旧条目时同步清理孤儿图片文件。
+ *   3. 设备快照：解析 lsblk/findmnt JSON 构建物理盘、分区、挂载与 USB 树。
+ */
 #include <ctype.h>
 #include <errno.h>
 #include <glib.h>
 #include <inttypes.h>
+#include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +29,11 @@
 
 /* ---------- 0. 通用轻量 JSON 与哈希辅助 ---------- */
 
+/*
+ * ms_clip_hash_bytes - 64 位 FNV-1a 内容指纹（用于剪贴板去重与图片命名）
+ *
+ * 常量 14695981039346656037 与 1099511628211 为标准 64 位 FNV-1a 参数。
+ */
 uint64_t ms_clip_hash_bytes(const void *data, size_t len)
 {
 	const unsigned char *p = data;
@@ -70,6 +86,11 @@ static const char *find_matching_delim(const char *start, char open_c,
 	return NULL;
 }
 
+/*
+ * find_json_obj_val - 在 JSON 对象顶层 (depth==1) 查找指定键对应的值起点
+ *
+ * 严格跟踪嵌套深度与字符串转义，避免误命中子对象内同名键或字符串内的冒号文本。
+ */
 static const char *find_json_obj_val(const char *obj, const char *end,
 				     const char *key)
 {
@@ -250,6 +271,7 @@ bool ms_notif_store_push(struct ms_notif_store *st, const char *app,
 			 int urgency, int64_t ts)
 {
 	const char *a = app ? app : "";
+	const char *eff_app;
 	const char *s = summary ? summary : "";
 	const char *b = body ? body : "";
 	struct ms_notif_item it;
@@ -258,6 +280,7 @@ bool ms_notif_store_push(struct ms_notif_store *st, const char *app,
 		return false;
 	if (a[0] == '\0' && s[0] == '\0' && b[0] == '\0')
 		return false;
+	eff_app = a[0] != '\0' ? a : "系统通知";
 	if (ts <= 0)
 		ts = (int64_t)time(NULL);
 	if (urgency < 0)
@@ -272,7 +295,7 @@ bool ms_notif_store_push(struct ms_notif_store *st, const char *app,
 
 		if (dt < 0)
 			dt = -dt;
-		if (dt <= 2 && strcmp(top->app_name, a) == 0 &&
+		if (dt <= 2 && strcmp(top->app_name, eff_app) == 0 &&
 		    strcmp(top->summary, s) == 0 &&
 		    strcmp(top->body, b) == 0) {
 			top->ts = ts;
@@ -284,8 +307,7 @@ bool ms_notif_store_push(struct ms_notif_store *st, const char *app,
 	it.id = st->next_id++;
 	it.ts = ts;
 	it.urgency = urgency;
-	snprintf(it.app_name, sizeof(it.app_name), "%s",
-		 a[0] != '\0' ? a : "系统通知");
+	snprintf(it.app_name, sizeof(it.app_name), "%s", eff_app);
 	snprintf(it.summary, sizeof(it.summary), "%s", s);
 	snprintf(it.body, sizeof(it.body), "%s", b);
 
@@ -339,62 +361,146 @@ static bool notif_store_has_content(const struct ms_notif_store *st,
 	return false;
 }
 
+/* 兼容 mako 1.10+ 扁平字符串与旧版 {"data": "..."} 包装字段 */
+static const char *mako_json_field_str(JsonObject *obj, const char *k1,
+				       const char *k2)
+{
+	JsonNode *n = NULL;
+
+	if (!obj)
+		return NULL;
+	if (k1 && json_object_has_member(obj, k1))
+		n = json_object_get_member(obj, k1);
+	else if (k2 && json_object_has_member(obj, k2))
+		n = json_object_get_member(obj, k2);
+	if (!n || JSON_NODE_HOLDS_NULL(n))
+		return NULL;
+	if (JSON_NODE_HOLDS_VALUE(n) &&
+	    json_node_get_value_type(n) == G_TYPE_STRING)
+		return json_node_get_string(n);
+	if (JSON_NODE_HOLDS_OBJECT(n)) {
+		JsonObject *sub = json_node_get_object(n);
+
+		if (sub && json_object_has_member(sub, "data")) {
+			JsonNode *dn = json_object_get_member(sub, "data");
+
+			if (dn && JSON_NODE_HOLDS_VALUE(dn) &&
+			    json_node_get_value_type(dn) == G_TYPE_STRING)
+				return json_node_get_string(dn);
+		}
+	}
+	return NULL;
+}
+
+static int mako_json_field_urgency(JsonObject *obj)
+{
+	const char *s;
+	JsonNode *n;
+
+	if (!obj || !json_object_has_member(obj, "urgency"))
+		return 1;
+	n = json_object_get_member(obj, "urgency");
+	if (n && JSON_NODE_HOLDS_OBJECT(n)) {
+		JsonObject *sub = json_node_get_object(n);
+
+		if (sub && json_object_has_member(sub, "data"))
+			n = json_object_get_member(sub, "data");
+	}
+	if (!n || !JSON_NODE_HOLDS_VALUE(n))
+		return 1;
+	if (json_node_get_value_type(n) == G_TYPE_INT64) {
+		gint64 v = json_node_get_int(n);
+
+		return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
+	}
+	if (json_node_get_value_type(n) != G_TYPE_STRING)
+		return 1;
+	s = json_node_get_string(n);
+	if (!s)
+		return 1;
+	if (strcmp(s, "low") == 0)
+		return 0;
+	if (strcmp(s, "critical") == 0 || strcmp(s, "high") == 0)
+		return 2;
+	return 1;
+}
+
 size_t ms_notif_store_parse_mako_json(struct ms_notif_store *st,
 				      const char *json)
 {
-	const char *arr;
-	const char *arr_end;
-	const char *p;
+	JsonParser *parser;
+	JsonNode *root;
+	JsonArray *arr = NULL;
 	struct ms_notif_item *tmp = NULL;
 	size_t tmp_cnt = 0;
 	size_t added = 0;
-	size_t i;
+	size_t k;
+	guint i;
+	guint len;
 	int64_t now = (int64_t)time(NULL);
 
-	if (!st || !json)
+	if (!st || !json || json[0] == '\0')
 		return 0;
-	arr = strchr(json, '[');
-	if (!arr)
+	parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, json, -1, NULL)) {
+		g_object_unref(parser);
 		return 0;
-	arr_end = find_matching_delim(arr, '[', ']');
-	if (!arr_end)
-		return 0;
+	}
+	root = json_parser_get_root(parser);
+	if (root && JSON_NODE_HOLDS_ARRAY(root)) {
+		arr = json_node_get_array(root);
+	} else if (root && JSON_NODE_HOLDS_OBJECT(root)) {
+		/* 兼容旧版 makoctl JSON: {"data": [[{...}, ...]]} */
+		JsonObject *ro = json_node_get_object(root);
 
-	p = arr + 1;
-	while (p < arr_end && tmp_cnt < MS_NOTIF_MAX_ITEMS) {
-		const char *obj = strchr(p, '{');
-		const char *end;
-		const char *v;
+		if (ro && json_object_has_member(ro, "data")) {
+			JsonNode *dn = json_object_get_member(ro, "data");
+
+			if (dn && JSON_NODE_HOLDS_ARRAY(dn)) {
+				JsonArray *outer = json_node_get_array(dn);
+
+				if (outer &&
+				    json_array_get_length(outer) > 0) {
+					JsonNode *f = json_array_get_element(
+						outer, 0);
+
+					if (f && JSON_NODE_HOLDS_ARRAY(f))
+						arr = json_node_get_array(f);
+					else
+						arr = outer;
+				}
+			}
+		}
+	}
+	if (!arr) {
+		g_object_unref(parser);
+		return 0;
+	}
+
+	len = json_array_get_length(arr);
+	for (i = 0; i < len && tmp_cnt < MS_NOTIF_MAX_ITEMS; ++i) {
+		JsonNode *el = json_array_get_element(arr, i);
+		JsonObject *obj;
+		const char *app;
+		const char *sum;
+		const char *body;
 		struct ms_notif_item it;
-		char urg_s[32] = "";
 		struct ms_notif_item *nb;
 
-		if (!obj || obj >= arr_end)
-			break;
-		end = find_matching_delim(obj, '{', '}');
-		if (!end || end > arr_end)
-			break;
-		p = end + 1;
-
+		if (!el || !JSON_NODE_HOLDS_OBJECT(el))
+			continue;
+		obj = json_node_get_object(el);
+		app = mako_json_field_str(obj, "app_name", "app-name");
+		sum = mako_json_field_str(obj, "summary", NULL);
+		body = mako_json_field_str(obj, "body", NULL);
 		memset(&it, 0, sizeof(it));
-		v = find_json_obj_val(obj, end, "app_name");
-		if (v)
-			parse_json_str(v, end, it.app_name,
-				       sizeof(it.app_name));
-		v = find_json_obj_val(obj, end, "summary");
-		if (v)
-			parse_json_str(v, end, it.summary, sizeof(it.summary));
-		v = find_json_obj_val(obj, end, "body");
-		if (v)
-			parse_json_str(v, end, it.body, sizeof(it.body));
-		v = find_json_obj_val(obj, end, "urgency");
-		if (v)
-			parse_json_str(v, end, urg_s, sizeof(urg_s));
-		it.urgency = 1;
-		if (strcmp(urg_s, "low") == 0)
-			it.urgency = 0;
-		else if (strcmp(urg_s, "critical") == 0)
-			it.urgency = 2;
+		if (app)
+			snprintf(it.app_name, sizeof(it.app_name), "%s", app);
+		if (sum)
+			snprintf(it.summary, sizeof(it.summary), "%s", sum);
+		if (body)
+			snprintf(it.body, sizeof(it.body), "%s", body);
+		it.urgency = mako_json_field_urgency(obj);
 
 		if (it.app_name[0] == '\0' && it.summary[0] == '\0' &&
 		    it.body[0] == '\0')
@@ -405,17 +511,18 @@ size_t ms_notif_store_parse_mako_json(struct ms_notif_store *st,
 		tmp = nb;
 		tmp[tmp_cnt++] = it;
 	}
+	g_object_unref(parser);
 
 	/* makoctl 按最新在前输出，故逆序头插保持顶部最新 */
-	for (i = tmp_cnt; i > 0; --i) {
-		const struct ms_notif_item *it = &tmp[i - 1];
+	for (k = tmp_cnt; k > 0; --k) {
+		const struct ms_notif_item *it = &tmp[k - 1];
 		const char *app = it->app_name[0] != '\0' ?
 				  it->app_name : "系统通知";
 
 		if (notif_store_has_content(st, app, it->summary, it->body))
 			continue;
 		if (ms_notif_store_push(st, app, it->summary, it->body,
-					it->urgency, now - (int64_t)(i - 1)))
+					it->urgency, now - (int64_t)(k - 1)))
 			++added;
 	}
 	free(tmp);
@@ -576,6 +683,12 @@ void ms_clip_store_clear(struct ms_clip_store *st, bool keep_pinned)
 	st->count = out;
 }
 
+/*
+ * clip_insert_pos - 返回剪贴板数组分区插入下标
+ *
+ * 数组分区不变量：全部置顶项（pinned==true）连续排列在前段 [0..P-1]，
+ * 非置顶项排列在后段 [P..count-1]，各段内部均按最新在前顺序排列。
+ */
 static size_t clip_insert_pos(const struct ms_clip_store *st, bool pinned)
 {
 	size_t i;
@@ -589,6 +702,11 @@ static size_t clip_insert_pos(const struct ms_clip_store *st, bool pinned)
 	return st->count;
 }
 
+/*
+ * clip_evict_overflow - 超出容量上限时优先淘汰尾部最旧的非置顶项
+ *
+ * 仅当所有条目均为置顶项时才退而淘汰队尾；被淘汰图片项同步 unlink 磁盘 PNG。
+ */
 static void clip_evict_overflow(struct ms_clip_store *st)
 {
 	while (st->count > MS_CLIP_MAX_ITEMS) {
@@ -913,6 +1031,12 @@ int ms_clip_store_load_from(const char *path, struct ms_clip_store *st)
 	return 0;
 }
 
+/*
+ * ms_clip_store_save_to - 原子持久化剪贴板历史索引到 history.ini
+ *
+ * 文本内容经 Base64 编码落盘：避免多行文本、首尾空格或特殊控制字符被 GKeyFile
+ * 截断或转义失真；图片条目仅记录缓存路径，实际 PNG 已按内容哈希独立落盘。
+ */
 int ms_clip_store_save_to(const char *path, const struct ms_clip_store *st)
 {
 	GKeyFile *kf;
@@ -1023,6 +1147,12 @@ static int push_usb(struct ms_dev_snapshot *snap,
 	return 0;
 }
 
+/*
+ * parse_lsblk_array - 递归解析 lsblk -J 块设备树并扁平化为分区列表
+ *
+ * 子分区向上继承父磁盘的型号（model）、总线类型（tran）与可移动标记（rm，
+ * USB 总线亦视为可移动）；过滤 loop/zram/rom/swap，且有子分区时隐藏父 disk 壳。
+ */
 static int parse_lsblk_array(const char *arr, const char *arr_end,
 			     const char *parent_model, const char *parent_tran,
 			     bool parent_rm, struct ms_dev_snapshot *snap)
@@ -1257,6 +1387,13 @@ struct usb_if_caps {
 	bool	has_hid;
 };
 
+/*
+ * inspect_usb_interfaces - 扫描单 USB 设备下各接口目录判断协议能力
+ *
+ * Linux sysfs 中接口子目录命名形如 "<bus_id>:1.0"，关键 USB-IF 类码：
+ *   06 = Still Image (MTP/PTP), ff/42/01 = Android ADB,
+ *   08 = Mass Storage, 01 = Audio, 03 = HID 输入外设。
+ */
 static void inspect_usb_interfaces(const char *dev_dir, const char *bus_id,
 				   struct usb_if_caps *caps)
 {
@@ -1585,6 +1722,16 @@ static char *run_probe_cmd(char **argv)
 	return out;
 }
 
+/*
+ * ms_dev_snapshot_collect - 串联四路探测源汇总完整块设备与外设快照
+ *
+ * 采集顺序与融合策略：
+ *   1. lsblk -J 获取全部物理磁盘分区与容量占用；
+ *   2. /sys/bus/usb/devices 零子进程识别已接入 USB 手机与外设；
+ *   3. gio mount -li 关联 GVFS MTP/gphoto2/AFC 挂载 URI；
+ *   4. adb devices -l 补全 Android 真实型号与 USB 调试授权状态；
+ *   5. 未装 gvfs-mtp 时为存在 KDE Dolphin 的环境兜底补齐 mtp:/ 入口。
+ */
 int ms_dev_snapshot_collect(struct ms_dev_snapshot *snap)
 {
 	char *bin;
