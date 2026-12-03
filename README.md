@@ -1,8 +1,8 @@
-# Material Shell
+# GAMUT
 
 简体中文 | [English](./README.en.md)
 
-面向 **Niri (26.04+) + Waybar + Mako** 的原生 **C17 / GTK4** 桌面外壳控制中心与壁纸守护进程，采用 Material 3 视觉风格，单仓库自包含，不依赖外部个人脚本。源码架构与模块说明见 [Documentation/README.md](./Documentation/README.md)。
+**GAMUT**（**G**TK **A**ll-in-one **M**aterial **U**nified **T**iling shell）是面向 **Niri (26.04+) + Waybar + Mako** 的原生 **C17 / GTK4** 桌面外壳控制中心与壁纸守护进程，采用 Material 3 视觉风格，单仓库自包含，不依赖外部个人脚本。源码架构与模块说明见 [Documentation/README.md](./Documentation/README.md)。
 
 ---
 
@@ -90,8 +90,8 @@ sudo apt install \
 ## 编译、测试与安装
 
 ```bash
-git clone git@github.com:Kuimuztion/material-shell.git
-cd material-shell
+git clone git@github.com:Kuimuztion/GAMUT.git
+cd GAMUT
 
 # 编译 Release (-O2)
 make -j"$(nproc)"
@@ -123,32 +123,32 @@ sudo make uninstall
 ```bash
 # 1. 部署配置文件到 ~/.config/waybar、~/.config/niri/material-shell.kdl 与 ~/.config/mako/config
 #    （仅当 ~/.config/niri/config.kdl 不存在时，才会自动生成默认 config.kdl）
-material-shell --deploy
+gamut --deploy
 
 # 2. 打开设置中心
-material-shell
+gamut
 
 # 3. 启动统一壳层守护进程
-material-shell --shell-daemon
+gamut --shell-daemon
 ```
 
 常用命令行参数：
 
 ```bash
-material-shell --page icons              # 直接打开指定设置页（如 icons / layout / sys）
-material-shell --launcher                # 切换应用启动器
-material-shell --calendar                # 切换下拉日历
-material-shell --notifications           # 切换通知中心面板
-material-shell --clipboard               # 切换剪贴板历史面板
-material-shell --devices                 # 切换设备与分区面板
-material-shell --dock-toggle             # 呼出/收回底部任务栏
-material-shell --wallpaper-daemon        # 运行 Wayland 多屏动态壁纸守护
-material-shell --live-wallpaper <目录>   # 切换指定 Wallpaper Engine 动态壁纸目录
-material-shell --rotate-wallpaper        # 按当前壁纸模式随机轮换一张壁纸
-material-shell --screenshot-screen       # 全屏截屏并保存/复制
-material-shell --screenshot-region       # 框选区域截屏并保存/复制
-material-shell --auto-icons              # 扫描并生成 480x480 圆形应用图标
-material-shell --apply-icons             # 扫描并将圆形图标写入 ~/.local/share/applications
+gamut --page icons              # 直接打开指定设置页（如 icons / layout / sys）
+gamut --launcher                # 切换应用启动器
+gamut --calendar                # 切换下拉日历
+gamut --notifications           # 切换通知中心面板
+gamut --clipboard               # 切换剪贴板历史面板
+gamut --devices                 # 切换设备与分区面板
+gamut --dock-toggle             # 呼出/收回底部任务栏
+gamut --wallpaper-daemon        # 运行 Wayland 多屏动态壁纸守护
+gamut --live-wallpaper <目录>   # 切换指定 Wallpaper Engine 动态壁纸目录
+gamut --rotate-wallpaper        # 按当前壁纸模式随机轮换一张壁纸
+gamut --screenshot-screen       # 全屏截屏并保存/复制
+gamut --screenshot-region       # 框选区域截屏并保存/复制
+gamut --auto-icons              # 扫描并生成 480x480 圆形应用图标
+gamut --apply-icons             # 扫描并将圆形图标写入 ~/.local/share/applications
 ```
 
 ---
@@ -157,7 +157,7 @@ material-shell --apply-icons             # 扫描并将圆形图标写入 ~/.loc
 
 1. **Niri 配置文件分离（不会覆盖已有 `config.kdl`）**：
    - 动态主题、毛玻璃、圆角、间距、输入/显示覆盖及壁纸 Overview 层规则（`place-within-backdrop true`）统一写入 `~/.config/niri/material-shell.kdl`。
-   - `~/.config/niri/config.kdl` **仅在不存在时**由 `material-shell --deploy` 生成；若已有自己的 `config.kdl`，请在其**末尾**追加以下内容：
+   - `~/.config/niri/config.kdl` **仅在不存在时**由 `gamut --deploy` 生成；若已有自己的 `config.kdl`，请在其**末尾**追加以下内容：
      ```kdl
      // 固定基础工作区（配合递归工作区守护使用）
      workspace "1"
@@ -166,18 +166,18 @@ material-shell --apply-icons             # 扫描并将圆形图标写入 ~/.loc
 
      // 随 Niri 自启顶栏与统一壳层守护
      spawn-at-startup "waybar"
-     spawn-at-startup "material-shell" "--shell-daemon"
+     spawn-at-startup "gamut" "--shell-daemon"
 
-     // 引入 Material Shell 动态生成的视觉、系统与壁纸 Overview 规则（放在末尾）
+     // 引入 GAMUT 动态生成的视觉、系统与壁纸 Overview 规则（放在末尾）
      include "material-shell.kdl"
      ```
-   - 如需改用 Material Shell 生成的默认 `config.kdl`，请先备份旧文件再执行 `--deploy`：
+   - 如需改用 GAMUT 生成的默认 `config.kdl`，请先备份旧文件再执行 `--deploy`：
      ```bash
      mv ~/.config/niri/config.kdl ~/.config/niri/config.kdl.bak
-     material-shell --deploy
+     gamut --deploy
      ```
 2. **Waybar 与 Mako 配置覆盖提醒**：
-   - 执行 `material-shell --deploy`（或在「开发与调试」页点击部署）会覆盖 `~/.config/waybar/{config.jsonc,style.css,colors.css,google-logo.svg}` 与 `~/.config/mako/config`，已有自定义配置请提前备份：
+   - 执行 `gamut --deploy`（或在「开发与调试」页点击部署）会覆盖 `~/.config/waybar/{config.jsonc,style.css,colors.css,google-logo.svg}` 与 `~/.config/mako/config`，已有自定义配置请提前备份：
      ```bash
      cp -a ~/.config/waybar ~/.config/waybar.bak 2>/dev/null || true
      cp -a ~/.config/mako ~/.config/mako.bak 2>/dev/null || true
@@ -221,7 +221,7 @@ material-shell --apply-icons             # 扫描并将圆形图标写入 ~/.loc
 ## 项目结构与开发者文档
 
 ```text
-material-shell/
+GAMUT/
 ├── Makefile                 # Release/Debug/Sanitizer 构建、80 列检查与安装规则
 ├── LICENSE                  # GPL-3.0-only 开源许可证
 ├── README.md / README.en.md # 中/英文说明文档

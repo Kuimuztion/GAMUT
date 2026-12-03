@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | `src/main.c` | — | `UI_SRCS` | 统一可执行文件入口：首行调优 glibc 分配器，解析全部 CLI 参数，为高频浮层命令提供 `<5ms` Unix IPC 快速路径，按需选择 Cairo/GL GSK 后端并分发至设置中心或各守护模式。 |
 | `src/config.c` | `include/config.h` | `CORE_SRCS` | 定义纯值结构体 `struct ms_config`、全局宏常量（`MS_APP_ID` / `MS_PATH_MAX` 等）、默认值、严格范围钳位 `ms_config_clamp()`、`settings.ini` 读写及 `config_version` 版本迁移。 |
-| `src/i18n.c` | `include/i18n.h` | `CORE_SRCS` | 进程内中/英双语切换（原子整数读写，线程安全），提供 `ms_tr(zh, en)` 宏/函数，仅作用于 Material Shell 自身界面，不篡改系统 `LANG`/`LC_*`。 |
+| `src/i18n.c` | `include/i18n.h` | `CORE_SRCS` | 进程内中/英双语切换（原子整数读写，线程安全），提供 `ms_tr(zh, en)` 宏/函数，仅作用于 GAMUT 自身界面，不篡改系统 `LANG`/`LC_*`。 |
 | `src/palette.c` | `include/palette.h` | `CORE_SRCS` | 壁纸 64×64 HSV 12 桶主色采样算法、Material 3 Expressive 深/浅/自动色板派生及 WCAG 2.1 前景/背景对比度校核（正文 `>= 4.5:1`）。 |
 | `src/render.c` | `include/render.h` | `CORE_SRCS` | 生成并部署 Waybar（`colors.css` / `style.css` / `config.jsonc` / `google-logo.svg`）、Niri 26.04+（`material-shell.kdl` 与首次开箱 `config.kdl`）与 Mako 配置；部署内嵌自用 SVG 图标；协调 Waybar / `swaybg` / Niri / 守护进程的热重载与启停。 |
 | `src/shell_ipc.c` | `include/shell_ipc.h` | `CORE_SRCS` | 统一壳层守护 Unix Socket 客户端（200ms 读写超时）、PID 文件路径定位、`ms_tune_allocator()` / `ms_trim_heap()` 内存控制，以及跨模块共享的 `ms_ascii_fmt_double()`、`ms_parse_ascii_floats()`、`ms_fit_fbo_size()` 基础原语。 |

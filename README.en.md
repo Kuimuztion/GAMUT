@@ -1,8 +1,8 @@
-# Material Shell
+# GAMUT
 
 [简体中文](./README.md) | English
 
-A native **C17 / GTK4** desktop shell control center and wallpaper daemon for **Niri (26.04+) + Waybar + Mako**, styled with Material 3 visuals and fully self-contained without external personal scripts. For architecture details and per-file module documentation, see [Documentation/README.md](./Documentation/README.md).
+**GAMUT** (**G**TK **A**ll-in-one **M**aterial **U**nified **T**iling shell) is a native **C17 / GTK4** desktop shell control center and wallpaper daemon for **Niri (26.04+) + Waybar + Mako**, styled with Material 3 visuals and fully self-contained without external personal scripts. For architecture details and per-file module documentation, see [Documentation/README.md](./Documentation/README.md).
 
 ---
 
@@ -90,8 +90,8 @@ sudo apt install \
 ## Build, Test & Install
 
 ```bash
-git clone git@github.com:Kuimuztion/material-shell.git
-cd material-shell
+git clone git@github.com:Kuimuztion/GAMUT.git
+cd GAMUT
 
 # Build Release (-O2)
 make -j"$(nproc)"
@@ -123,32 +123,32 @@ sudo make uninstall
 ```bash
 # 1. Deploy configs to ~/.config/waybar, ~/.config/niri/material-shell.kdl & ~/.config/mako/config
 #    (Only creates ~/.config/niri/config.kdl if it does not already exist)
-material-shell --deploy
+gamut --deploy
 
 # 2. Open the Settings UI
-material-shell
+gamut
 
 # 3. Start the unified shell daemon
-material-shell --shell-daemon
+gamut --shell-daemon
 ```
 
 Common CLI flags:
 
 ```bash
-material-shell --page icons              # Open a specific settings page directly (e.g. icons, layout, sys)
-material-shell --launcher                # Toggle the App Launcher
-material-shell --calendar                # Toggle the Calendar popup
-material-shell --notifications           # Toggle the Notification Center panel
-material-shell --clipboard               # Toggle the Clipboard History panel
-material-shell --devices                 # Toggle the Drives & Devices panel
-material-shell --dock-toggle             # Show/hide the bottom Dock
-material-shell --wallpaper-daemon        # Run the multi-monitor Wayland live wallpaper daemon
-material-shell --live-wallpaper <dir>    # Switch to a Wallpaper Engine workshop directory
-material-shell --rotate-wallpaper        # Pick a random wallpaper in the active mode
-material-shell --screenshot-screen       # Fullscreen screenshot (save + clipboard)
-material-shell --screenshot-region       # Region screenshot (save + clipboard)
-material-shell --auto-icons              # Scan and generate 480x480 circular app icons
-material-shell --apply-icons             # Scan and apply icons to ~/.local/share/applications
+gamut --page icons              # Open a specific settings page directly (e.g. icons, layout, sys)
+gamut --launcher                # Toggle the App Launcher
+gamut --calendar                # Toggle the Calendar popup
+gamut --notifications           # Toggle the Notification Center panel
+gamut --clipboard               # Toggle the Clipboard History panel
+gamut --devices                 # Toggle the Drives & Devices panel
+gamut --dock-toggle             # Show/hide the bottom Dock
+gamut --wallpaper-daemon        # Run the multi-monitor Wayland live wallpaper daemon
+gamut --live-wallpaper <dir>    # Switch to a Wallpaper Engine workshop directory
+gamut --rotate-wallpaper        # Pick a random wallpaper in the active mode
+gamut --screenshot-screen       # Fullscreen screenshot (save + clipboard)
+gamut --screenshot-region       # Region screenshot (save + clipboard)
+gamut --auto-icons              # Scan and generate 480x480 circular app icons
+gamut --apply-icons             # Scan and apply icons to ~/.local/share/applications
 ```
 
 ---
@@ -164,20 +164,20 @@ material-shell --apply-icons             # Scan and apply icons to ~/.local/shar
      workspace "2"
      workspace "3"
 
-     // Autostart Waybar and the unified Material Shell daemon
+     // Autostart Waybar and the unified GAMUT daemon
      spawn-at-startup "waybar"
-     spawn-at-startup "material-shell" "--shell-daemon"
+     spawn-at-startup "gamut" "--shell-daemon"
 
-     // Include Material Shell's generated theme, system & wallpaper Overview rules
+     // Include GAMUT's generated theme, system & wallpaper Overview rules
      include "material-shell.kdl"
      ```
-   - To switch to Material Shell's default `config.kdl`, back up yours first and re-run `--deploy`:
+   - To switch to GAMUT's default `config.kdl`, back up yours first and re-run `--deploy`:
      ```bash
      mv ~/.config/niri/config.kdl ~/.config/niri/config.kdl.bak
-     material-shell --deploy
+     gamut --deploy
      ```
 2. **Waybar & Mako Config Overwrite Warning**:
-   - Running `material-shell --deploy` (or clicking Deploy in Developer Options) overwrites `~/.config/waybar/{config.jsonc,style.css,colors.css,google-logo.svg}` and `~/.config/mako/config`. Back up existing configs beforehand if needed:
+   - Running `gamut --deploy` (or clicking Deploy in Developer Options) overwrites `~/.config/waybar/{config.jsonc,style.css,colors.css,google-logo.svg}` and `~/.config/mako/config`. Back up existing configs beforehand if needed:
      ```bash
      cp -a ~/.config/waybar ~/.config/waybar.bak 2>/dev/null || true
      cp -a ~/.config/mako ~/.config/mako.bak 2>/dev/null || true
@@ -221,7 +221,7 @@ material-shell --apply-icons             # Scan and apply icons to ~/.local/shar
 ## Project Layout & Developer Documentation
 
 ```text
-material-shell/
+GAMUT/
 ├── Makefile                 # Release/Debug/Sanitizer builds, width check & install targets
 ├── LICENSE                  # GPL-3.0-only license
 ├── README.md / README.en.md # Chinese & English documentation

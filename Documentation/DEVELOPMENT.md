@@ -1,6 +1,6 @@
 # 开发、扩展与维护指南
 
-本文档汇总 **Material Shell** 的代码风格、构建测试流程以及最常见的二次开发与排障步骤，帮助贡献者快速上手并保持代码库一致性。
+本文档汇总 **GAMUT**（**G**TK **A**ll-in-one **M**aterial **U**nified **T**iling shell）的代码风格、构建测试流程以及最常见的二次开发与排障步骤，帮助贡献者快速上手并保持代码库一致性。
 
 ---
 
@@ -57,7 +57,7 @@
 4. 运行 `make test-san` 确认在 AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer 下零报错、零泄漏。
 
 ### 2.4 新增或修改设置页图标（防底框拉长）
-Material Shell 界面小图标使用 `Material Icons Round` 字体的 OpenType 连字特性。**如果填写了该字体未收录的连字名，Pango 会回退为多个空白占位字形，导致图标圆底框被横向撑宽且看不见图标**。
+GAMUT 界面小图标使用 `Material Icons Round` 字体的 OpenType 连字特性。**如果填写了该字体未收录的连字名，Pango 会回退为多个空白占位字形，导致图标圆底框被横向撑宽且看不见图标**。
 
 新增图标前建议用以下单行命令验证目标连字在 `Material Icons Round` 下只渲染为 **1 个字形**：
 
@@ -81,7 +81,7 @@ for name in ["center_focus_strong", "view_carousel"]:
 ### 2.5 调试与维护动态壁纸子系统（Beta）
 - **两阶段加载边界**：涉及磁盘 I/O、LZ4 解压、JSON 解析、着色器预处理与骨骼/粒子反序列化的代码应放在 `ms_we_scene_prep_create()`（后台线程可安全执行）；OpenGL 纹理上传、着色器编译链接与 VAO/FBO 创建必须严格留在主线程 GL 上下文（`ms_we_scene_create_from_prep()`）。
 - **二进制资产防御**：Wallpaper Engine 创意工坊包内容不可信，所有偏移、长度、纹理最小字节（`ms_we_tex_min_bytes()`）、顶点索引与子网格范围均须在上传 GPU 前做溢出与越界校验。
-- **单独前台运行调试**：可直接停止旧守护后在前台运行 `./material-shell --wallpaper-daemon` 观察标准错误输出，或使用 `G_MESSAGES_DEBUG=all` 与 `GST_DEBUG=2` 定位 GStreamer 解码管线问题。
+- **单独前台运行调试**：可直接停止旧守护后在前台运行 `./gamut --wallpaper-daemon` 观察标准错误输出，或使用 `G_MESSAGES_DEBUG=all` 与 `GST_DEBUG=2` 定位 GStreamer 解码管线问题。
 
 ---
 

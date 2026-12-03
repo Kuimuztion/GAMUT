@@ -1,5 +1,6 @@
 # Build outputs & compiled binaries
 /build/
+/gamut
 /material-shell
 *.o
 *.d

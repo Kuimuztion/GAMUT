@@ -1,6 +1,6 @@
-# Material Shell 开发者与维护文档
+# GAMUT 开发者与维护文档
 
-本目录面向希望阅读源码、二次开发、排查问题或参与维护 **Material Shell** 的开发者，系统整理了项目的整体架构、全部 40 个 `.c` 源文件与 39 个 `.h` 头文件的模块划分，以及构建、测试与扩展实践。
+本目录面向希望阅读源码、二次开发、排查问题或参与维护 **GAMUT**（**G**TK **A**ll-in-one **M**aterial **U**nified **T**iling shell）的开发者，系统整理了项目的整体架构、全部 40 个 `.c` 源文件与 39 个 `.h` 头文件的模块划分，以及构建、测试与扩展实践。
 
 ## 文档索引
 
@@ -13,7 +13,7 @@
 ## 快速目录映射
 
 ```text
-material-shell/
+GAMUT/
 ├── include/          # 全部 39 个项目内部头文件（Makefile 通过 -Iinclude 引入）
 ├── src/              # 全部 40 个 C17 源文件（分为零 GTK 的 CORE_SRCS 与 GTK4/GL 的 UI_SRCS）
 ├── tests/            # 核心单元测试（test_core.c，直接链接 CORE_SRCS，支持 ASan/UBSan）

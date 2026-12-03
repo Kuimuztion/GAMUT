@@ -1,8 +1,8 @@
 [Desktop Entry]
-Name=Material Shell
+Name=GAMUT
 GenericName=Waybar & Niri Material 3 Settings
 Comment=Configure Android 17 / Material 3 Expressive Waybar & Niri theme
-Exec=material-shell
+Exec=gamut
 Icon=io.github.kuimuztion.material-shell
 Terminal=false
 Type=Application

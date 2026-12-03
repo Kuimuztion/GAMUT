@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Kuimuztion
 
 APP_ID := io.github.kuimuztion.material-shell
-TARGET := material-shell
+TARGET := gamut
 TEST_BIN := build/test_core
 PREFIX ?= /usr/local
 CC ?= gcc
