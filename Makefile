@@ -159,11 +159,18 @@ install: $(TARGET)
 		$(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop
 	install -Dm644 data/$(APP_ID).svg \
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg
+	install -Dm644 data/kitty/kitty.conf \
+		$(DESTDIR)$(PREFIX)/share/gamut/kitty/kitty.conf
+	install -Dm644 data/kitty/theme.conf \
+		$(DESTDIR)$(PREFIX)/share/gamut/kitty/theme.conf
+	install -Dm644 data/wallpapers/default.png \
+		$(DESTDIR)$(PREFIX)/share/gamut/wallpapers/default.png
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg
+	rm -rf $(DESTDIR)$(PREFIX)/share/gamut
 
 clean:
 	rm -rf build $(TARGET)

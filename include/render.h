@@ -73,6 +73,19 @@ int ms_render_deploy_user(const struct ms_config *cfg,
 const char *ms_render_app_icon_svg(void);
 
 /*
+ * ms_render_ensure_default_wallpaper - 确保用户壁纸目录存在内置默认静态壁纸
+ * @out: 接收已落盘默认壁纸路径的缓冲区，可为 NULL
+ * @cap: 缓冲区容量（字节）
+ *
+ * 若 ~/Pictures/Wallpapers/default.png 尚不存在，自动从安装目录或源码目录的
+ * share/gamut/wallpapers/default.png 复制一份。
+ *
+ * 返回值: 0 成功并保证文件存在；负 errno 失败或未找到随包默认壁纸。
+ * 线程安全: 否。
+ */
+int ms_render_ensure_default_wallpaper(char *out, size_t cap);
+
+/*
  * ms_render_ensure_self_icon - 幂等同步应用 SVG 图标与 .desktop 到用户目录
  *
  * 将内嵌 Material 3 齿轮 SVG 写入

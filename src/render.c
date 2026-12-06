@@ -980,21 +980,30 @@ static void resolve_self_binary(char *buf, size_t cap)
 	ms_self_exe_path(buf, cap, true);
 }
 
+/*
+ * append_live_slot_mod - 生成兼容全版本 Waybar（v0.9..v0.16+）的实时信号模块
+ *
+ * 必须省略 "interval" 仅保留 "signal"：Waybar v0.12-v0.15 若同时见到
+ * "interval": "once" 与 "signal" 会退回 continuousWorker()，命令退出一次后
+ * 永久失联；省略 "interval" 后全部版本均进入 waitingWorker()，启动即读取首帧
+ * 并在每次收到 SIGRTMIN+N 时重新拉取 tmpfs 槽位。
+ */
 static void append_live_slot_mod(GString *out, const char *mod_name,
-				 const char *bar_dir, const char *slot_name,
-				 int sig, const char *extra_json, bool comma)
+				 const char *slot_name, int sig,
+				 const char *extra_json, bool comma)
 {
 	g_string_append_printf(out,
 		"  \"%s\": {\n"
-		"    \"exec\": \"cat '%s/%s' 2>/dev/null || true\",\n"
+		"    \"exec\": \"cat \\\"${XDG_RUNTIME_DIR:-"
+		"${XDG_CACHE_HOME:-$HOME/.cache}}/material-shell/bar/%s\\\" "
+		"2>/dev/null || true\",\n"
 		"    \"return-type\": \"json\",\n"
-		"    \"interval\": \"once\",\n"
 		"    \"signal\": %d,\n"
 		"    \"hide-empty-text\": true,\n"
 		"    \"exec-on-event\": false,\n"
 		"    \"tooltip\": false%s\n"
 		"  }%s\n",
-		mod_name, bar_dir, slot_name, sig,
+		mod_name, slot_name, sig,
 		extra_json ? extra_json : "", comma ? "," : "");
 }
 
@@ -1009,12 +1018,8 @@ static void build_niri_live_config_jsonc(GString *out,
 					 const struct ms_config *cfg,
 					 const char *bin_path)
 {
-	char bar_dir[MS_PATH_MAX];
 	GString *extra = g_string_new(NULL);
 	int i;
-
-	if (ms_bar_live_dir(bar_dir, sizeof(bar_dir)) != 0)
-		snprintf(bar_dir, sizeof(bar_dir), "/tmp");
 
 	g_string_append_printf(out,
 		"{\n"
@@ -1061,7 +1066,7 @@ static void build_niri_live_config_jsonc(GString *out,
 		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
 		"2>/dev/null && kill -RTMIN+1 \\\"$p\\\" 2>/dev/null || "
 		"'%s' --notifications\"", bin_path);
-	append_live_slot_mod(out, "custom/notif", bar_dir, "notif",
+	append_live_slot_mod(out, "custom/notif", "notif",
 			     MS_BAR_SIG_STATIC, extra->str, true);
 
 	g_string_printf(extra,
@@ -1071,7 +1076,7 @@ static void build_niri_live_config_jsonc(GString *out,
 		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
 		"2>/dev/null && kill -RTMIN+2 \\\"$p\\\" 2>/dev/null || "
 		"'%s' --clipboard\"", bin_path);
-	append_live_slot_mod(out, "custom/clipboard", bar_dir, "clipboard",
+	append_live_slot_mod(out, "custom/clipboard", "clipboard",
 			     MS_BAR_SIG_STATIC, extra->str, true);
 
 	g_string_printf(extra,
@@ -1081,10 +1086,10 @@ static void build_niri_live_config_jsonc(GString *out,
 		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
 		"2>/dev/null && kill -RTMIN+3 \\\"$p\\\" 2>/dev/null || "
 		"'%s' --devices\"", bin_path);
-	append_live_slot_mod(out, "custom/devices", bar_dir, "devices",
+	append_live_slot_mod(out, "custom/devices", "devices",
 			     MS_BAR_SIG_STATIC, extra->str, true);
 
-	append_live_slot_mod(out, "custom/ws-compact", bar_dir, "ws-compact",
+	append_live_slot_mod(out, "custom/ws-compact", "ws-compact",
 			     MS_BAR_SIG_NIRI,
 			     ",\n    \"on-click\": "
 			     "\"niri msg action toggle-overview\",\n"
@@ -1115,11 +1120,11 @@ static void build_niri_live_config_jsonc(GString *out,
 		g_string_printf(extra,
 			",\n    \"on-click\": "
 			"\"niri msg action focus-workspace %d\"", i);
-		append_live_slot_mod(out, mname, bar_dir, sname,
+		append_live_slot_mod(out, mname, sname,
 				     MS_BAR_SIG_NIRI, extra->str, true);
 	}
 
-	append_live_slot_mod(out, "custom/window", bar_dir, "window",
+	append_live_slot_mod(out, "custom/window", "window",
 			     MS_BAR_SIG_NIRI, NULL, true);
 
 	g_string_printf(extra,
@@ -1129,10 +1134,10 @@ static void build_niri_live_config_jsonc(GString *out,
 		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
 		"2>/dev/null && kill -HUP \\\"$p\\\" || "
 		"'%s' --calendar\"", bin_path);
-	append_live_slot_mod(out, "custom/clock", bar_dir, "clock",
+	append_live_slot_mod(out, "custom/clock", "clock",
 			     MS_BAR_SIG_CLOCK, extra->str, true);
 
-	append_live_slot_mod(out, "custom/media", bar_dir, "media",
+	append_live_slot_mod(out, "custom/media", "media",
 			     MS_BAR_SIG_MEDIA,
 			     ",\n    \"on-click\": \"playerctl play-pause\"",
 			     true);
@@ -1142,9 +1147,9 @@ static void build_niri_live_config_jsonc(GString *out,
 		"    \"orientation\": \"horizontal\",\n"
 		"    \"modules\": [\"custom/cpu\", \"custom/memory\"]\n"
 		"  },\n");
-	append_live_slot_mod(out, "custom/cpu", bar_dir, "cpu",
+	append_live_slot_mod(out, "custom/cpu", "cpu",
 			     MS_BAR_SIG_METRICS, NULL, true);
-	append_live_slot_mod(out, "custom/memory", bar_dir, "memory",
+	append_live_slot_mod(out, "custom/memory", "memory",
 			     MS_BAR_SIG_METRICS, NULL, true);
 
 	g_string_append(out,
@@ -1156,12 +1161,12 @@ static void build_niri_live_config_jsonc(GString *out,
 
 	g_string_printf(extra,
 		",\n    \"on-click\": \"'%s' --network &\"", bin_path);
-	append_live_slot_mod(out, "custom/network", bar_dir, "network",
+	append_live_slot_mod(out, "custom/network", "network",
 			     MS_BAR_SIG_NET, extra->str, true);
 
 	g_string_printf(extra,
 		",\n    \"on-click\": \"'%s' --bluetooth &\"", bin_path);
-	append_live_slot_mod(out, "custom/bluetooth", bar_dir, "bluetooth",
+	append_live_slot_mod(out, "custom/bluetooth", "bluetooth",
 			     MS_BAR_SIG_STATIC, extra->str, true);
 
 	g_string_printf(extra,
@@ -1172,7 +1177,7 @@ static void build_niri_live_config_jsonc(GString *out,
 		"\"wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%%+\",\n"
 		"    \"on-scroll-down\": "
 		"\"wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%%-\"", bin_path);
-	append_live_slot_mod(out, "custom/audio", bar_dir, "audio",
+	append_live_slot_mod(out, "custom/audio", "audio",
 			     MS_BAR_SIG_AUDIO, extra->str, true);
 
 	g_string_printf(extra,
@@ -1183,12 +1188,12 @@ static void build_niri_live_config_jsonc(GString *out,
 		"\"wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SOURCE@ 5%%+\",\n"
 		"    \"on-scroll-down\": "
 		"\"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 5%%-\"", bin_path);
-	append_live_slot_mod(out, "custom/mic", bar_dir, "mic",
+	append_live_slot_mod(out, "custom/mic", "mic",
 			     MS_BAR_SIG_AUDIO, extra->str, true);
 
 	g_string_printf(extra,
 		",\n    \"on-click\": \"'%s' --hub &\"", bin_path);
-	append_live_slot_mod(out, "custom/updates", bar_dir, "updates",
+	append_live_slot_mod(out, "custom/updates", "updates",
 			     MS_BAR_SIG_STATIC, extra->str, true);
 
 	g_string_append(out,
@@ -1202,7 +1207,7 @@ static void build_niri_live_config_jsonc(GString *out,
 		",\n    \"on-click\": \"'%s' &\",\n"
 		"    \"on-click-right\": \"'%s' --toggle-theme --apply\"",
 		bin_path, bin_path);
-	append_live_slot_mod(out, "custom/material-shell", bar_dir,
+	append_live_slot_mod(out, "custom/material-shell",
 			     "material-shell", MS_BAR_SIG_STATIC, extra->str,
 			     false);
 	g_string_append(out, "}\n");
@@ -1552,6 +1557,16 @@ static void build_niri_kdl(GString *out, const struct ms_config *cfg,
 		"  geometry-corner-radius %d\n"
 		"  clip-to-geometry true\n"
 		"  draw-border-with-background false\n"
+		"}\n\n"
+		"window-rule {\n"
+		"  match app-id=\"^kitty$\"\n"
+		"  geometry-corner-radius 18\n"
+		"  clip-to-geometry true\n"
+		"  draw-border-with-background false\n"
+		"  background-effect {\n"
+		"    blur false\n"
+		"    xray false\n"
+		"  }\n"
 		"}\n\n",
 		cfg->win_gaps, center_str, f_cw,
 		hex_pri, hex_out, cfg->win_radius);
@@ -1668,7 +1683,8 @@ static int render_all_to_ex(const char *base_dir, const struct ms_config *cfg,
 			if (!strstr(old_cfg, "reload_style_on_change") ||
 			    (ms_render_use_niri_modules(cfg) &&
 			     (!strstr(old_cfg, "\"custom/clock\"") ||
-			      !strstr(old_cfg, "\"custom/ws12\""))))
+			      !strstr(old_cfg, "\"custom/ws12\"") ||
+			      strstr(old_cfg, "\"interval\": \"once\""))))
 				waybar_watch_upgrade = true;
 			g_free(old_cfg);
 		}
@@ -1832,8 +1848,160 @@ int ms_render_ensure_self_icon(void)
 	return ret;
 }
 
+static bool find_bundled_asset(const char *rel, char *out, size_t cap)
+{
+	char exe[MS_PATH_MAX];
+	char *exe_dir;
+	char *cand[5];
+	int n = 0;
+	int i;
+	bool found = false;
+
+	if (!rel || !out || cap == 0)
+		return false;
+	out[0] = '\0';
+	resolve_self_binary(exe, sizeof(exe));
+	exe_dir = g_path_get_dirname(exe);
+	if (exe_dir && exe_dir[0] == '/') {
+		cand[n++] = g_build_filename(exe_dir, "..", "share",
+					     "gamut", rel, NULL);
+		cand[n++] = g_build_filename(exe_dir, "data", rel, NULL);
+		cand[n++] = g_build_filename(exe_dir, "..", "data",
+					     rel, NULL);
+	}
+	cand[n++] = g_build_filename("/usr/local/share/gamut", rel, NULL);
+	cand[n++] = g_build_filename("/usr/share/gamut", rel, NULL);
+
+	for (i = 0; i < n; ++i) {
+		if (!found && g_file_test(cand[i], G_FILE_TEST_IS_REGULAR)) {
+			if (snprintf(out, cap, "%s", cand[i]) < (int)cap)
+				found = true;
+		}
+		g_free(cand[i]);
+	}
+	g_free(exe_dir);
+	return found;
+}
+
+static int copy_file_if_missing(const char *src, const char *dst)
+{
+	char tmp[MS_PATH_MAX];
+	char *dir;
+	FILE *in = NULL;
+	FILE *out = NULL;
+	unsigned char *buf = NULL;
+	size_t n;
+	int ret = 0;
+
+	if (!src || !dst)
+		return -EINVAL;
+	if (g_file_test(dst, G_FILE_TEST_IS_REGULAR))
+		return 0;
+	if (!g_file_test(src, G_FILE_TEST_IS_REGULAR))
+		return -ENOENT;
+	dir = g_path_get_dirname(dst);
+	if (g_mkdir_with_parents(dir, 0755) != 0) {
+		g_free(dir);
+		return -EIO;
+	}
+	g_free(dir);
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", dst) >= (int)sizeof(tmp))
+		return -ENAMETOOLONG;
+
+	buf = g_malloc(32768);
+	in = fopen(src, "rb");
+	if (!in) {
+		ret = -errno;
+		/* 打开内置资源源文件失败，释放缓冲退出 */
+		goto out_clean;
+	}
+	out = fopen(tmp, "wb");
+	if (!out) {
+		ret = -errno;
+		/* 创建目标临时文件失败，关闭输入流退出 */
+		goto out_clean;
+	}
+	while ((n = fread(buf, 1, 32768, in)) > 0) {
+		if (fwrite(buf, 1, n, out) != n) {
+			ret = -EIO;
+			/* 写入临时文件不完整，清理残留后退出 */
+			goto out_clean;
+		}
+	}
+	if (ferror(in)) {
+		ret = -EIO;
+		/* 读取源文件过程发生 I/O 错误，清理退出 */
+		goto out_clean;
+	}
+	if (fclose(out) != 0) {
+		out = NULL;
+		ret = -EIO;
+		/* 刷盘关闭目标临时文件失败，删除半成品退出 */
+		goto out_clean;
+	}
+	out = NULL;
+	if (rename(tmp, dst) != 0)
+		ret = -errno;
+
+out_clean:
+	if (in)
+		fclose(in);
+	if (out)
+		fclose(out);
+	if (ret != 0)
+		unlink(tmp);
+	g_free(buf);
+	return ret;
+}
+
+int ms_render_ensure_default_wallpaper(char *out, size_t cap)
+{
+	const char *home = g_get_home_dir();
+	char src[MS_PATH_MAX];
+	char dst[MS_PATH_MAX];
+	int ret;
+
+	if (!home || home[0] == '\0')
+		return -ENOENT;
+	ret = join_path(dst, sizeof(dst), home,
+			"Pictures/Wallpapers/default.png");
+	if (ret != 0)
+		return ret;
+	if (!g_file_test(dst, G_FILE_TEST_IS_REGULAR)) {
+		if (!find_bundled_asset("wallpapers/default.png",
+					src, sizeof(src)))
+			return -ENOENT;
+		ret = copy_file_if_missing(src, dst);
+		if (ret != 0)
+			return ret;
+	}
+	if (out && cap > 0) {
+		if (snprintf(out, cap, "%s", dst) >= (int)cap)
+			return -ENAMETOOLONG;
+	}
+	return 0;
+}
+
+static void ensure_default_kitty_config(const char *xdg_cfg)
+{
+	static const char *const files[2] = {
+		"kitty/kitty.conf",
+		"kitty/theme.conf",
+	};
+	char src[MS_PATH_MAX];
+	char dst[MS_PATH_MAX];
+	size_t i;
+
+	for (i = 0; i < G_N_ELEMENTS(files); ++i) {
+		if (!find_bundled_asset(files[i], src, sizeof(src)))
+			continue;
+		if (join_path(dst, sizeof(dst), xdg_cfg, files[i]) == 0)
+			copy_file_if_missing(src, dst);
+	}
+}
+
 /*
- * ms_render_deploy_user - 将最新配置部署到 ~/.config/{waybar,niri,mako}
+ * ms_render_deploy_user - 将最新配置部署到 ~/.config/{waybar,niri,mako,kitty}
  *
  * 写入 ~/.config/waybar 时始终强制启用原生 Niri 工作区模块；若用户尚未建立
  * ~/.config/niri/config.kdl，则自动生成完整开箱模板并写入默认快捷键表，
@@ -1852,6 +2020,8 @@ int ms_render_deploy_user(const struct ms_config *cfg,
 		return -EINVAL;
 
 	ms_render_ensure_self_icon();
+	ensure_default_kitty_config(xdg_cfg);
+	ms_render_ensure_default_wallpaper(NULL, 0);
 
 	/* 部署到 ~/.config/waybar 始终面向真实 Niri，强制启用无闪实时模块 */
 	niri_copy = *cfg;
@@ -1972,6 +2142,7 @@ static bool pid_is_waybar(pid_t pid)
 		return false;
 	g_strstrip(comm);
 	if (strcmp(comm, "waybar") == 0 ||
+	    strcmp(comm, "gamut") == 0 ||
 	    strcmp(comm, MS_APP_NAME) == 0) {
 		snprintf(proc_path, sizeof(proc_path),
 			 "/proc/%d/stat", (int)pid);
@@ -2022,6 +2193,12 @@ static void stop_named_bar(const char *fname)
 		unlink(path);
 }
 
+static void detach_child_session(gpointer user_data)
+{
+	(void)user_data;
+	(void)setsid();
+}
+
 static int spawn_waybar_pair(const char *waybar_bin, const char *cfg_path,
 			     const char *css_path, const char *pid_name)
 {
@@ -2038,8 +2215,10 @@ static int spawn_waybar_pair(const char *waybar_bin, const char *cfg_path,
 	argv[4] = (char *)css_path;
 	argv[5] = NULL;
 
-	if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT,
-			   NULL, NULL, &child, &err)) {
+	if (!g_spawn_async(NULL, argv, NULL,
+			   G_SPAWN_STDOUT_TO_DEV_NULL |
+			   G_SPAWN_STDERR_TO_DEV_NULL,
+			   detach_child_session, NULL, &child, &err)) {
 		g_clear_error(&err);
 		return -EIO;
 	}
@@ -2145,7 +2324,8 @@ static bool proc_is_shell_overlay(pid_t pid)
 			const char *base = strrchr(arg, '/');
 
 			base = base ? base + 1 : arg;
-			is_ms = strcmp(base, MS_APP_NAME) == 0;
+			is_ms = strcmp(base, "gamut") == 0 ||
+				strcmp(base, MS_APP_NAME) == 0;
 			if (!is_ms)
 				break;
 		} else if (strcmp(arg, "--dock") == 0 ||
@@ -2252,7 +2432,8 @@ static bool has_session_dock_running(void)
 		pid = (pid_t)strtol(name, NULL, 10);
 		if (pid <= 1 || !pid_owned_by_me(pid))
 			continue;
-		if (!proc_cmdline_has_substr(pid, "--dock"))
+		if (!proc_cmdline_has_substr(pid, "--dock") &&
+		    !proc_cmdline_has_substr(pid, "--shell-daemon"))
 			continue;
 		if (!proc_is_shell_overlay(pid))
 			continue;
@@ -2339,16 +2520,48 @@ static void spawn_dock_proc(bool record_pid)
 
 	resolve_self_binary(bin_path, sizeof(bin_path));
 	dargv[0] = bin_path;
-	dargv[1] = (char *)"--dock";
+	/* Niri 原生会话下直接托管完整壳层守护（含 bar_live 与 Dock） */
+	dargv[1] = (char *)(record_pid ? "--dock" : "--shell-daemon");
 	dargv[2] = NULL;
-	if (!g_spawn_async(NULL, dargv, NULL, G_SPAWN_DEFAULT,
-			   NULL, NULL, &dpid, NULL))
+	if (!g_spawn_async(NULL, dargv, NULL,
+			   G_SPAWN_STDOUT_TO_DEV_NULL |
+			   G_SPAWN_STDERR_TO_DEV_NULL,
+			   detach_child_session, NULL, &dpid, NULL))
 		return;
 	if (record_pid && dpid > 1 &&
 	    named_pidfile("dock.pid", pid_path, sizeof(pid_path)) == 0) {
 		snprintf(pid_buf, sizeof(pid_buf), "%d\n", (int)dpid);
 		write_text_file(pid_path, pid_buf);
 	}
+}
+
+static bool spawn_via_niri(const char *cmd)
+{
+	char *niri_bin;
+	char *argv[7];
+	int status = 0;
+	bool ok = false;
+
+	if (!ms_is_niri_session() || !cmd || cmd[0] == '\0')
+		return false;
+	niri_bin = g_find_program_in_path("niri");
+	if (!niri_bin)
+		return false;
+	argv[0] = niri_bin;
+	argv[1] = (char *)"msg";
+	argv[2] = (char *)"action";
+	argv[3] = (char *)"spawn";
+	argv[4] = (char *)"--";
+	argv[5] = (char *)cmd;
+	argv[6] = NULL;
+	if (g_spawn_sync(NULL, argv, NULL,
+			 G_SPAWN_STDOUT_TO_DEV_NULL |
+			 G_SPAWN_STDERR_TO_DEV_NULL,
+			 NULL, NULL, NULL, NULL, &status, NULL) &&
+	    status == 0)
+		ok = true;
+	g_free(niri_bin);
+	return ok;
 }
 
 static int restart_niri_waybar(pid_t old_pid)
@@ -2367,14 +2580,26 @@ static int restart_niri_waybar(pid_t old_pid)
 			g_usleep(25000);
 		}
 	}
-	argv[0] = waybar_bin;
-	argv[1] = NULL;
-	if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT,
-			   NULL, NULL, NULL, NULL)) {
-		g_free(waybar_bin);
-		return -EIO;
+	/* 优先经 Niri 托管拉起 Waybar，避免终端/脚本退出时 SIGHUP 误杀顶栏 */
+	if (!spawn_via_niri(waybar_bin)) {
+		argv[0] = waybar_bin;
+		argv[1] = NULL;
+		if (!g_spawn_async(NULL, argv, NULL,
+				   G_SPAWN_STDOUT_TO_DEV_NULL |
+				   G_SPAWN_STDERR_TO_DEV_NULL,
+				   detach_child_session, NULL, NULL, NULL)) {
+			g_free(waybar_bin);
+			return -EIO;
+		}
 	}
 	g_free(waybar_bin);
+	/* 等待新 Waybar 完成实时信号处理器注册后再补发全量槽位信号 */
+	for (i = 0; i < 30; ++i) {
+		g_usleep(50000);
+		if (ms_bar_live_waybar_ready())
+			break;
+	}
+	ms_bar_live_resync_signals();
 	return 0;
 }
 
@@ -2683,8 +2908,10 @@ int ms_wallpaper_apply_swaybg_now(const char *path)
 	argv[4] = (char *)path;
 	argv[5] = NULL;
 
-	if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT,
-			   NULL, NULL, &child, &err)) {
+	if (!g_spawn_async(NULL, argv, NULL,
+			   G_SPAWN_STDOUT_TO_DEV_NULL |
+			   G_SPAWN_STDERR_TO_DEV_NULL,
+			   detach_child_session, NULL, &child, &err)) {
 		g_clear_error(&err);
 		g_free(bin);
 		return -EIO;

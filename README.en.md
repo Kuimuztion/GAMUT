@@ -23,14 +23,15 @@ sudo dnf install \
 
 # 2. Core runtime dependencies, GStreamer base codecs & fonts
 sudo dnf install \
-  niri waybar swaybg mako wl-clipboard ImageMagick wireplumber libnotify \
+  niri waybar swaybg mako kitty wl-clipboard ImageMagick wireplumber libnotify \
   gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free \
-  google-roboto-fonts material-icons-fonts google-noto-sans-cjk-fonts
+  google-roboto-fonts material-icons-fonts google-noto-sans-cjk-fonts \
+  cascadia-code-fonts
 
 # 3. Optional utilities (video codecs, network/BT/disk mounting, backlight/DDC, default apps)
 sudo dnf install \
   gstreamer1-plugin-openh264 NetworkManager bluez udisks2 \
-  brightnessctl ddcutil pavucontrol kitty dolphin
+  brightnessctl ddcutil pavucontrol dolphin
 # With RPM Fusion enabled, gstreamer1-plugin-libav provides broader MP4/HEVC video wallpaper decoding
 ```
 
@@ -45,14 +46,14 @@ sudo pacman -S --needed \
 
 # 2. Core runtime dependencies, video codec plugins & fonts
 sudo pacman -S --needed \
-  niri waybar swaybg mako wl-clipboard imagemagick wireplumber libnotify \
+  niri waybar swaybg mako kitty wl-clipboard imagemagick wireplumber libnotify \
   gst-plugins-base gst-plugins-good gst-libav \
-  ttf-roboto noto-fonts-cjk ttf-material-icons
+  ttf-roboto noto-fonts-cjk ttf-cascadia-code ttf-material-icons
 
 # 3. Optional utilities (network/BT/disk mounting, backlight/DDC, default apps)
 sudo pacman -S --needed \
   networkmanager bluez-utils udisks2 \
-  brightnessctl ddcutil pavucontrol kitty dolphin
+  brightnessctl ddcutil pavucontrol dolphin
 ```
 
 > **Arch Font Note**: UI icons rely on `Material Icons Round` ligatures. If `ttf-material-icons` omits the Round variant and icons appear missing or stretched, install `otf-material-icons` (or `material-symbols-git` from the AUR), or download `MaterialIconsRound-Regular.otf` from [google/material-design-icons](https://github.com/google/material-design-icons) into `~/.local/share/fonts/` and run `fc-cache -fv`.
@@ -71,15 +72,15 @@ sudo apt install \
 
 # 2. Core runtime dependencies, video codec plugins & fonts (supports IM7 `magick` and IM6 `convert`)
 sudo apt install \
-  waybar swaybg mako-notifier wl-clipboard imagemagick wireplumber \
+  waybar swaybg mako-notifier kitty wl-clipboard imagemagick wireplumber \
   libnotify-bin gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-  gstreamer1.0-libav fonts-roboto fonts-noto-cjk \
+  gstreamer1.0-libav fonts-roboto fonts-noto-cjk fonts-cascadia-code \
   fonts-material-design-icons-iconfont
 
 # 3. Optional utilities
 sudo apt install \
   network-manager bluez udisks2 \
-  brightnessctl ddcutil pavucontrol kitty dolphin
+  brightnessctl ddcutil pavucontrol dolphin
 ```
 
 > **Debian / Ubuntu Notes**:
@@ -148,8 +149,8 @@ sudo make uninstall
 ## Quick Start
 
 ```bash
-# 1. Deploy configs to ~/.config/waybar, ~/.config/niri/material-shell.kdl & ~/.config/mako/config
-#    (Only creates ~/.config/niri/config.kdl if it does not already exist)
+# 1. Deploy Waybar / Niri / Mako / Kitty configs and the bundled default static wallpaper
+#    (~/.config/niri/config.kdl and kitty configs are only provisioned when missing)
 gamut --deploy
 
 # 2. Open the Settings UI
@@ -214,7 +215,8 @@ gamut --apply-icons             # Scan and apply icons to ~/.local/share/applica
      cp -a ~/.config/waybar ~/.config/waybar.bak 2>/dev/null || true
      cp -a ~/.config/mako ~/.config/mako.bak 2>/dev/null || true
      ```
-3. **Wallpaper Directories & Live Wallpapers (Beta)**:
+3. **Bundled Default Wallpaper, Kitty Terminal Config & Live Wallpapers (Beta)**:
+   - The repository bundles a default static wallpaper (`data/wallpapers/default.png`) and a translucent Catppuccin Mocha Kitty terminal preset (`data/kitty/{kitty.conf,theme.conf}`). Fresh installs via `./scripts/install.sh` or `gamut --deploy` automatically provision them to `~/Pictures/Wallpapers/default.png` and `~/.config/kitty/` and sample the initial Material 3 palette (existing custom configs are preserved or backed up as `.pre-gamut.bak`).
    - Static wallpapers are scanned recursively from `~/Pictures/Wallpapers` and all subdirectories.
    - Live wallpapers automatically detect local Steam Wallpaper Engine Workshop items (AppID `431960`) and bundled `assets`, caching the detected path in `settings.ini` and checking incrementally for new entries afterward.
    - Live wallpaper support is **Beta** and requires no third-party wallpaper tools; **some Scene-type Wallpaper Engine wallpapers may not be fully compatible**.
@@ -266,7 +268,7 @@ GAMUT/
 ├── src/                     # Project C17 sources (48 .c files: 24 CORE_SRCS & 24 UI_SRCS)
 ├── tests/                   # Core unit tests (test_core.c)
 ├── protocols/               # wlr-gamma-control & wlr-screencopy Wayland XML protocols
-└── data/                    # Desktop entry & SVG icon assets
+└── data/                    # Desktop entry, SVG icon, bundled Kitty preset & default wallpaper
 ```
 
 For contributors and maintainers, see [Documentation/README.md](./Documentation/README.md):

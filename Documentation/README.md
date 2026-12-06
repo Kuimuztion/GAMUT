@@ -19,7 +19,7 @@ GAMUT/
 ├── scripts/          # 多发行版一键安装脚本 (install.sh) 与软件中心免密脚本 (setup-pkg-sudo.sh)
 ├── tests/            # 核心单元测试（test_core.c，直接链接 CORE_SRCS，支持 ASan/UBSan）
 ├── protocols/        # Wayland 扩展协议 XML（wlr-gamma-control / wlr-screencopy）
-├── data/             # 应用 .desktop、主 SVG 图标与顶栏图标资源
+├── data/             # 应用 .desktop、SVG 图标、内置 Kitty 配置与默认静态壁纸
 ├── Documentation/    # 本开发者与维护文档目录（含 assets/ 基准对比图）
 └── Makefile          # Release/Debug/Sanitizer 构建、测试、80 列检查与安装规则
 ```

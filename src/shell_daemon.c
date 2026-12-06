@@ -484,6 +484,10 @@ static const char *dispatch_ipc_cmd(struct shell_daemon_state *st,
 		ms_dock_toggle_visible(st->dock);
 		return "ok\n";
 	}
+	if (strcmp(cmd, "bar:resync") == 0) {
+		ms_bar_live_resync_signals();
+		return "ok\n";
+	}
 	if (strcmp(cmd, "reload") == 0) {
 		schedule_reload(st);
 		return "ok\n";
@@ -713,6 +717,7 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 
 	st->app = app;
 	g_application_hold(G_APPLICATION(app));
+	save_daemon_pid(st);
 	ms_render_ensure_self_icon();
 
 	/* 统一守护内仅注册一份全局 CSS Provider 与一份配置监听 */
@@ -743,7 +748,6 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 	sync_wall_rotate_timer(st);
 
 	start_ipc_server(st);
-	save_daemon_pid(st);
 	ms_wallpaper_set_transition_hook(on_daemon_wall_transition, st);
 	ms_trim_heap();
 	setup_rt_panel_signals(st);

@@ -23,14 +23,15 @@ sudo dnf install \
 
 # 2. 核心运行依赖、GStreamer 基础解码器与字体
 sudo dnf install \
-  niri waybar swaybg mako wl-clipboard ImageMagick wireplumber libnotify \
+  niri waybar swaybg mako kitty wl-clipboard ImageMagick wireplumber libnotify \
   gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free \
-  google-roboto-fonts material-icons-fonts google-noto-sans-cjk-fonts
+  google-roboto-fonts material-icons-fonts google-noto-sans-cjk-fonts \
+  cascadia-code-fonts
 
 # 3. 可选工具（视频编码解码、网络/蓝牙/磁盘挂载、亮度与外接屏 DDC、默认应用）
 sudo dnf install \
   gstreamer1-plugin-openh264 NetworkManager bluez udisks2 \
-  brightnessctl ddcutil pavucontrol kitty dolphin
+  brightnessctl ddcutil pavucontrol dolphin
 # 若已启用 RPM Fusion，可额外安装 gstreamer1-plugin-libav 以支持更多 MP4/HEVC 视频壁纸编码
 ```
 
@@ -45,14 +46,14 @@ sudo pacman -S --needed \
 
 # 2. 核心运行依赖、视频解码插件与字体
 sudo pacman -S --needed \
-  niri waybar swaybg mako wl-clipboard imagemagick wireplumber libnotify \
+  niri waybar swaybg mako kitty wl-clipboard imagemagick wireplumber libnotify \
   gst-plugins-base gst-plugins-good gst-libav \
-  ttf-roboto noto-fonts-cjk ttf-material-icons
+  ttf-roboto noto-fonts-cjk ttf-cascadia-code ttf-material-icons
 
 # 3. 可选工具（网络/蓝牙/磁盘挂载、亮度与外接屏 DDC、默认应用）
 sudo pacman -S --needed \
   networkmanager bluez-utils udisks2 \
-  brightnessctl ddcutil pavucontrol kitty dolphin
+  brightnessctl ddcutil pavucontrol dolphin
 ```
 
 > **Arch 字体说明**：界面图标依赖 `Material Icons Round` 连字。若 `ttf-material-icons` 未包含 Round 变体导致图标缺失或底框异常拉长，可安装 `otf-material-icons`（或 AUR `material-symbols-git`），或从 [google/material-design-icons](https://github.com/google/material-design-icons) 下载 `MaterialIconsRound-Regular.otf` 放入 `~/.local/share/fonts/` 后执行 `fc-cache -fv`。
@@ -71,15 +72,15 @@ sudo apt install \
 
 # 2. 核心运行依赖、视频解码插件与字体（图标引擎兼容 ImageMagick 6 convert 与 7 magick）
 sudo apt install \
-  waybar swaybg mako-notifier wl-clipboard imagemagick wireplumber \
+  waybar swaybg mako-notifier kitty wl-clipboard imagemagick wireplumber \
   libnotify-bin gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-  gstreamer1.0-libav fonts-roboto fonts-noto-cjk \
+  gstreamer1.0-libav fonts-roboto fonts-noto-cjk fonts-cascadia-code \
   fonts-material-design-icons-iconfont
 
 # 3. 可选工具
 sudo apt install \
   network-manager bluez udisks2 \
-  brightnessctl ddcutil pavucontrol kitty dolphin
+  brightnessctl ddcutil pavucontrol dolphin
 ```
 
 > **Debian / Ubuntu 补充说明**：
@@ -148,8 +149,8 @@ sudo make uninstall
 ## 快速上手
 
 ```bash
-# 1. 部署配置文件到 ~/.config/waybar、~/.config/niri/material-shell.kdl 与 ~/.config/mako/config
-#    （仅当 ~/.config/niri/config.kdl 不存在时，才会自动生成默认 config.kdl）
+# 1. 部署 Waybar / Niri / Mako / Kitty 配置与内置默认静态壁纸
+#    （~/.config/niri/config.kdl 与 kitty 配置仅在缺失时自动生成，不覆盖自定义配置）
 gamut --deploy
 
 # 2. 打开设置中心
@@ -214,7 +215,8 @@ gamut --apply-icons             # 扫描并将圆形图标写入 ~/.local/share/
      cp -a ~/.config/waybar ~/.config/waybar.bak 2>/dev/null || true
      cp -a ~/.config/mako ~/.config/mako.bak 2>/dev/null || true
      ```
-3. **壁纸目录与动态壁纸（Beta）说明**：
+3. **默认静态壁纸、Kitty 终端配置与动态壁纸（Beta）说明**：
+   - 源码内置默认静态壁纸（`data/wallpapers/default.png`）与半透明 Catppuccin Mocha 风格 Kitty 终端配置（`data/kitty/{kitty.conf,theme.conf}`）；通过 `./scripts/install.sh` 或 `gamut --deploy` 首次部署时会自动安装至 `~/Pictures/Wallpapers/default.png` 与 `~/.config/kitty/`，并自动提取 Material 3 主题色（已有自定义配置会自动保留或备份为 `.pre-gamut.bak`）。
    - 静态壁纸递归扫描 `~/Pictures/Wallpapers` 及其全部子目录。
    - 动态壁纸会自动探测本地 Steam Wallpaper Engine 创意工坊（AppID `431960`）与内置 `assets` 目录，首次发现后缓存路径至 `settings.ini`，后续仅增量检测新增条目。
    - 动态壁纸功能当前处于 **Beta** 阶段，不依赖第三方壁纸工具；**对于部分场景（Scene）类型的壁纸不一定完美兼容**。
@@ -266,7 +268,7 @@ GAMUT/
 ├── src/                     # 项目源文件（48 个 .c，分为 24 个 CORE_SRCS 与 24 个 UI_SRCS）
 ├── tests/                   # 核心单元测试（test_core.c）
 ├── protocols/               # wlr-gamma-control & wlr-screencopy Wayland 协议 XML
-└── data/                    # 应用 .desktop 与 SVG 图标资源
+└── data/                    # 应用 .desktop、SVG 图标、内置 Kitty 配置与默认静态壁纸
 ```
 
 参与开发或维护请查阅 [Documentation/README.md](./Documentation/README.md)：

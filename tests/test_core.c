@@ -283,6 +283,10 @@ static void test_render_outputs(const char *tmp_dir)
 	assert(strstr(txt, "\"custom/notif\"") != NULL);
 	assert(strstr(txt, "\"custom/clipboard\"") != NULL);
 	assert(strstr(txt, "\"custom/devices\"") != NULL);
+	/* 省略 interval 仅保留 signal，兼容 Arch/全版本 Waybar waitingWorker */
+	assert(strstr(txt, "\"interval\"") == NULL);
+	assert(strstr(txt, "${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}"
+			   "/material-shell/bar/clock") != NULL);
 	g_clear_pointer(&txt, g_free);
 
 	assert(g_file_get_contents(p_dock, &txt, NULL, NULL));
@@ -302,6 +306,8 @@ static void test_render_outputs(const char *tmp_dir)
 	       NULL);
 	assert(strstr(txt, "place-within-backdrop true") != NULL);
 	assert(strstr(txt, "draw-border-with-background false") != NULL);
+	assert(strstr(txt, "match app-id=\"^kitty$\"") != NULL);
+	assert(strstr(txt, "geometry-corner-radius 18") != NULL);
 	assert(strstr(txt, "repeat-delay 140") != NULL);
 	assert(strstr(txt, "output \"HDMI-A-1\"") != NULL);
 	assert(strstr(txt, "mode \"1920x1080@75.000\"") != NULL);

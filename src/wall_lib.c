@@ -1075,7 +1075,8 @@ int ms_wall_daemon_stop(void)
 		pid_t pid = (pid_t)strtol(txt, NULL, 10);
 
 		g_free(txt);
-		if (pid_matches_comm_and_uid(pid, MS_APP_NAME)) {
+		if (pid_matches_comm_and_uid(pid, "gamut") ||
+		    pid_matches_comm_and_uid(pid, MS_APP_NAME)) {
 			kill(pid, SIGTERM);
 			for (i = 0; i < 20; ++i) {
 				if (kill(pid, 0) != 0)

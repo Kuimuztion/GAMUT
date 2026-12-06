@@ -60,6 +60,25 @@ int ms_bar_live_sync_static(const struct ms_config *cfg, bool notify);
 void ms_bar_live_signal_waybar(int sig_offset);
 
 /*
+ * ms_bar_live_waybar_ready - 检测是否存在已注册实时信号掩码的存活 Waybar
+ *
+ * 返回值: true 表示至少有一个当前用户的 waybar 已就绪可安全接收 SIGRTMIN+N。
+ * 线程安全: 是。
+ */
+bool ms_bar_live_waybar_ready(void);
+
+/*
+ * ms_bar_live_resync_signals - 一次性广播全部实时模块信号 (SIGRTMIN+10..16)
+ *
+ * 用于 Waybar 新启动或热重启后消除与壳层守护并行初始化的竞态，确保全部槽位
+ * 立即完整刷新。
+ *
+ * 返回值: 无。
+ * 线程安全: 是。
+ */
+void ms_bar_live_resync_signals(void);
+
+/*
  * ms_bar_live_start - 在常驻壳层守护主循环中启动顶栏无闪实时数据源
  * @cfg: 初始配置快照，非 NULL
  *

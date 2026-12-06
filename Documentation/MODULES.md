@@ -13,7 +13,7 @@
 | `src/i18n.c` | `include/i18n.h` | `CORE_SRCS` | 进程内中/英双语切换（原子整数读写，线程安全），提供 `ms_tr(zh, en)` 宏/函数，仅作用于 GAMUT 自身界面，不篡改系统 `LANG`/`LC_*`。 |
 | `src/palette.c` | `include/palette.h` | `CORE_SRCS` | 壁纸 64×64 HSV 12 桶主色采样算法（PNG 走纯 C `libpng16` 快速解码）、Material 3 Expressive 深/浅/自动色板派生及 WCAG 2.1 前景/背景对比度校核（正文 `>= 4.5:1`）。 |
 | `src/bar_live.c` | `include/bar_live.h` | `CORE_SRCS` | Waybar 零闪烁热更新数据驱动：在 `$XDG_RUNTIME_DIR/material-shell/bar/`（tmpfs）实时维护时钟、CPU/内存、Niri 三形态工作区与窗题、音频、网络、媒体及顶栏入口槽位，按需发送 `SIGRTMIN+10..16` 通知 Waybar 无感刷新。 |
-| `src/render.c` | `include/render.h` | `CORE_SRCS` | 生成并部署 Waybar（`colors.css` / `style.css` / `config.jsonc` / `google-logo.svg`）、Niri 26.04+（`material-shell.kdl` 与首次开箱 `config.kdl`）与 Mako 配置；部署内嵌自用 SVG 图标；协调 Waybar 无闪热重载、`swaybg` / 守护内壁纸圆形过渡钩子与进程生命周期。 |
+| `src/render.c` | `include/render.h` | `CORE_SRCS` | 生成并部署全版本 Waybar 兼容配置（省略 `interval` 仅用 `signal` 触发 `waitingWorker()` 与动态 `$XDG_RUNTIME_DIR` 槽位路径）、Niri 26.04+（含 Kitty 透明圆角规则与首次开箱 `config.kdl`）、Mako、内嵌 SVG、内置 Kitty 配置与默认静态壁纸；协调无闪热重载与守护生命周期。 |
 | `src/shell_ipc.c` | `include/shell_ipc.h` | `CORE_SRCS` | 统一壳层守护 Unix Socket 客户端（200ms 读写超时，支持 `MS_PATH_MAX` 级路径载荷）、PID 文件路径定位、`ms_tune_allocator()`（`M_ARENA_MAX=2` / `64KiB` mmap 阈值）/ `ms_trim_heap()` 内存控制，以及跨模块共享的 locale 无关浮点与 FBO 尺寸原语。 |
 | `src/theme_css.c` | `include/theme_css.h` | `UI_SRCS` | 生成全套 Material 3 GTK4 CSS 样式表（`@define-color a_*` 语义令牌注入，完整适配深色与浅色主题热换肤），并提供 `ms_ui_monitor_logical_size()` 供各窗口自适应显示器逻辑尺寸。 |
 | `src/m3_widgets.c` | `include/m3_widgets.h` | `UI_SRCS` | Material 3 Expressive 原生自绘控件库：12 瓣花瓣/扇贝动态模拟表盘（随主题色板实时联动）、波形进度条、加载指示器等共享 Cairo 矢量组件。 |
@@ -105,11 +105,13 @@
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `scripts/install.sh` | 多发行版一键安装脚本：自动解析 `/etc/os-release` 识别 Arch / RHEL-Fedora / Ubuntu-Debian / Gentoo / openSUSE / Void / Alpine / Solus（仅识别失败时交互询问包管理器），支持 `--dry-run` / `--setup-sudo` / `--prefix`。 |
+| `scripts/install.sh` | 多发行版一键安装脚本：自动解析 `/etc/os-release` 识别 8 大发行版系（含 `kitty` 与 Cascadia Code 字体）、部署 Kitty 配置与默认静态壁纸、补全已有 Niri `config.kdl` 自启项、安装并立即重启生效，支持 `--dry-run` / `--setup-sudo` / `--prefix`。 |
 | `scripts/setup-pkg-sudo.sh` | 为「软件与控制中心」写入精确白名单范围的 `/etc/sudoers.d/` 免密包管理配置（含 `visudo -c` 校验与一键撤销）。 |
 | `protocols/wlr-gamma-control-unstable-v1.xml` | 护眼色温与色彩饱和度硬件 Gamma LUT 协议定义（由 `wayland-scanner` 生成至 `build/gen/`）。 |
 | `protocols/wlr-screencopy-unstable-v1.xml` | 零外部工具静默截屏协议定义（由 `wayland-scanner` 生成至 `build/gen/`）。 |
 | `data/io.github.kuimuztion.material-shell.svg` | 应用主 SVG 图标，构建期自动转为 `build/gen/app_icon_svg.h` 内嵌至二进制。 |
 | `data/io.github.kuimuztion.material-shell.desktop` | 应用桌面启动项模板，用于 `make install`。 |
 | `data/google-logo.svg` | 顶栏左上角应用菜单参考矢量资源。 |
+| `data/kitty/kitty.conf`、`theme.conf` | 内置 Kitty 终端配置与 Catppuccin Mocha 配色主题（Cascadia Code + 半透明磨砂窗口，安装至 `<PREFIX>/share/gamut/kitty/`）。 |
+| `data/wallpapers/default.png` | 内置默认 4K 静态壁纸（安装至 `<PREFIX>/share/gamut/wallpapers/default.png`，首次部署自动复制至 `~/Pictures/Wallpapers/default.png` 并提取主题色）。 |
 | `tests/test_core.c` | 针对全部 24 个 `CORE_SRCS` 模块的自动化单元测试套件（含 `libpng16`、多发行版包管理、网络蓝牙解析、顶栏实时槽位等），支持 Release、Debug 与 ASan/UBSan/LSan 内存检错。 |

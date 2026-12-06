@@ -377,6 +377,15 @@ static int apply_cli_mutations(const struct cli_opts *o, struct ms_config *cfg)
 		if (ms_detect_plasma_wallpaper(detected, sizeof(detected)) == 0)
 			wp = detected;
 	}
+	if (!wp && o->do_deploy &&
+	    (cfg->wall_kind != MS_WALL_LIVE ||
+	     cfg->live_wallpaper[0] == '\0') &&
+	    (cfg->wallpaper[0] == '\0' ||
+	     !g_file_test(cfg->wallpaper, G_FILE_TEST_IS_REGULAR))) {
+		if (ms_render_ensure_default_wallpaper(
+			    detected, sizeof(detected)) == 0)
+			wp = detected;
+	}
 
 	if (wp) {
 		struct ms_rgb seeds[MS_SEED_COUNT];

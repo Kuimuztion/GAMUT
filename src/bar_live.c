@@ -54,6 +54,7 @@ struct ms_bar_live {
 	guint			net_id;
 	guint			audio_deb_id;
 	guint			audio_fallback_id;
+	guint			boot_resync_id;
 
 	/* CPU 采样基线 */
 	uint64_t		cpu_prev_total;
@@ -244,39 +245,64 @@ static bool write_slot_file(const char *dir, GHashTable *cache,
 	return true;
 }
 
-static bool pid_is_own_waybar(pid_t pid, uid_t uid)
+/*
+ * pid_waybar_handles_sig - 校验进程为当前用户的 waybar 且已注册实时信号处理
+ *
+ * Linux 下 SIGRTMIN+N 默认动作是直接终止进程；若在 Waybar 冷启动尚未完成
+ * sigaction 注册前即发送信号会误杀顶栏。通过 /proc/<pid>/status 中的
+ * SigCgt/SigBlk 位掩码确认目标信号已被捕获或阻塞后再投递，彻底杜绝竞态误杀。
+ */
+static bool pid_waybar_handles_sig(pid_t pid, uid_t uid, int sig)
 {
 	char p_path[64];
-	char *comm = NULL;
+	char line[128];
 	struct stat st;
-	bool ok = false;
+	FILE *fp;
+	bool is_wb = false;
+	uint64_t mask = 0;
 
-	if (pid <= 1)
+	if (pid <= 1 || sig < 1 || sig > 64)
 		return false;
 	snprintf(p_path, sizeof(p_path), "/proc/%d", (int)pid);
 	if (stat(p_path, &st) != 0 || st.st_uid != uid)
 		return false;
-	snprintf(p_path, sizeof(p_path), "/proc/%d/comm", (int)pid);
-	if (!g_file_get_contents(p_path, &comm, NULL, NULL))
+	snprintf(p_path, sizeof(p_path), "/proc/%d/status", (int)pid);
+	fp = fopen(p_path, "r");
+	if (!fp)
 		return false;
-	g_strstrip(comm);
-	ok = strcmp(comm, "waybar") == 0;
-	g_free(comm);
-	return ok;
+	while (fgets(line, sizeof(line), fp)) {
+		if (strncmp(line, "Name:", 5) == 0) {
+			char *v = line + 5;
+
+			while (*v == ' ' || *v == '\t')
+				++v;
+			if (strncmp(v, "waybar", 6) == 0 &&
+			    (v[6] == '\n' || v[6] == '\0'))
+				is_wb = true;
+			else
+				break;
+		} else if (strncmp(line, "SigBlk:", 7) == 0 ||
+			   strncmp(line, "SigCgt:", 7) == 0) {
+			mask |= strtoull(line + 7, NULL, 16);
+		}
+	}
+	fclose(fp);
+	return is_wb && ((mask >> (unsigned)(sig - 1)) & 1ULL) != 0ULL;
 }
 
-void ms_bar_live_signal_waybar(int sig_offset)
+static bool scan_waybar_signal(int sig_offset, bool do_kill)
 {
 	int sig = SIGRTMIN + sig_offset;
 	uid_t uid = getuid();
 	DIR *d;
 	struct dirent *de;
+	bool found = false;
 
 	if (sig_offset < 1 || sig > SIGRTMAX)
-		return;
+		return false;
 	d = opendir("/proc");
 	if (!d)
-		return;
+		return false;
 	while ((de = readdir(d)) != NULL) {
 		char *end = NULL;
 		long val;
@@ -286,10 +312,43 @@ void ms_bar_live_signal_waybar(int sig_offset)
 		val = strtol(de->d_name, &end, 10);
 		if (!end || *end != '\0' || val <= 1)
 			continue;
-		if (pid_is_own_waybar((pid_t)val, uid))
-			kill((pid_t)val, sig);
+		if (pid_waybar_handles_sig((pid_t)val, uid, sig)) {
+			found = true;
+			if (do_kill)
+				kill((pid_t)val, sig);
+			else
+				break;
+		}
 	}
 	closedir(d);
+	return found;
+}
+
+void ms_bar_live_signal_waybar(int sig_offset)
+{
+	scan_waybar_signal(sig_offset, true);
+}
+
+bool ms_bar_live_waybar_ready(void)
+{
+	return scan_waybar_signal(MS_BAR_SIG_STATIC, false);
+}
+
+void ms_bar_live_resync_signals(void)
+{
+	static const int sigs[] = {
+		MS_BAR_SIG_STATIC,
+		MS_BAR_SIG_CLOCK,
+		MS_BAR_SIG_METRICS,
+		MS_BAR_SIG_NIRI,
+		MS_BAR_SIG_AUDIO,
+		MS_BAR_SIG_NET,
+		MS_BAR_SIG_MEDIA,
+	};
+	size_t i;
+
+	for (i = 0; i < G_N_ELEMENTS(sigs); ++i)
+		ms_bar_live_signal_waybar(sigs[i]);
 }
 
 /* ---------- 2. 静态功能按钮槽位同步 ---------- */
@@ -1462,6 +1521,16 @@ static void start_media_watch(struct ms_bar_live *bl)
 					    bl->cancel, on_media_line, bl);
 }
 
+static gboolean on_boot_resync_cb(gpointer data)
+{
+	struct ms_bar_live *bl = data;
+
+	bl->boot_resync_id = 0;
+	if (!bl->stopped)
+		ms_bar_live_resync_signals();
+	return G_SOURCE_REMOVE;
+}
+
 /* ---------- 9. 公共生命周期管理 ---------- */
 
 struct ms_bar_live *ms_bar_live_start(const struct ms_config *cfg)
@@ -1504,6 +1573,8 @@ struct ms_bar_live *ms_bar_live_start(const struct ms_config *cfg)
 
 	start_audio_watch(bl);
 	start_media_watch(bl);
+	/* 延迟 750ms 复播一次全量信号，消除与 Waybar 并行冷启动的时序竞态 */
+	bl->boot_resync_id = g_timeout_add(750, on_boot_resync_cb, bl);
 	return bl;
 }
 
@@ -1559,6 +1630,10 @@ void ms_bar_live_stop(struct ms_bar_live *bl)
 	if (bl->audio_fallback_id) {
 		g_source_remove(bl->audio_fallback_id);
 		bl->audio_fallback_id = 0;
+	}
+	if (bl->boot_resync_id) {
+		g_source_remove(bl->boot_resync_id);
+		bl->boot_resync_id = 0;
 	}
 	if (bl->niri_reconn_id) {
 		g_source_remove(bl->niri_reconn_id);

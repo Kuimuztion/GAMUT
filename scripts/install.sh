@@ -279,9 +279,9 @@ install_deps_pacman() {
 		gtk4 gtk4-layer-shell gdk-pixbuf2 glib2 libepoxy
 		gstreamer gst-plugins-base gst-plugins-good
 		lz4 json-glib libpng
-		waybar swaybg mako imagemagick wl-clipboard
+		waybar swaybg mako kitty imagemagick wl-clipboard
 		playerctl wireplumber libpulse networkmanager bluez bluez-utils
-		ttf-roboto noto-fonts-cjk
+		ttf-roboto noto-fonts-cjk ttf-cascadia-code
 	)
 	local flags=(-Sy --needed)
 	[[ "${AUTO_YES}" -eq 1 ]] && flags+=(--noconfirm)
@@ -298,9 +298,10 @@ install_deps_dnf() {
 		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel glib2-devel
 		libepoxy-devel gstreamer1-devel gstreamer1-plugins-base-devel
 		gstreamer1-plugins-good lz4-devel json-glib-devel libpng-devel
-		waybar swaybg mako ImageMagick wl-clipboard
+		waybar swaybg mako kitty ImageMagick wl-clipboard
 		playerctl wireplumber pulseaudio-utils NetworkManager bluez
 		google-roboto-fonts google-noto-sans-cjk-vf-fonts
+		cascadia-code-fonts
 	)
 	local flags=(install)
 	[[ "${AUTO_YES}" -eq 1 ]] && flags+=(-y)
@@ -328,9 +329,9 @@ install_deps_apt() {
 		libglib2.0-dev libepoxy-dev
 		libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 		gstreamer1.0-plugins-good liblz4-dev libjson-glib-dev libpng-dev
-		waybar swaybg mako-notifier imagemagick wl-clipboard
+		waybar swaybg mako-notifier kitty imagemagick wl-clipboard
 		playerctl wireplumber pulseaudio-utils network-manager bluez
-		fonts-roboto fonts-noto-cjk
+		fonts-roboto fonts-noto-cjk fonts-cascadia-code
 	)
 	local flags=(install)
 	[[ "${AUTO_YES}" -eq 1 ]] && flags+=(-y)
@@ -352,11 +353,12 @@ install_deps_emerge() {
 		media-libs/gstreamer media-libs/gst-plugins-base
 		media-libs/gst-plugins-good app-arch/lz4 dev-libs/json-glib
 		media-libs/libpng
-		gui-apps/waybar gui-apps/swaybg gui-apps/mako
+		gui-apps/waybar gui-apps/swaybg gui-apps/mako x11-terms/kitty
 		media-gfx/imagemagick gui-apps/wl-clipboard
 		media-sound/playerctl media-video/wireplumber
 		net-misc/networkmanager net-wireless/bluez
 		media-fonts/roboto media-fonts/noto-cjk
+		media-fonts/cascadia-code
 	)
 	local flags=(--noreplace --changed-use)
 	[[ "${AUTO_YES}" -eq 0 ]] && flags+=(--ask)
@@ -373,9 +375,10 @@ install_deps_zypper() {
 		libepoxy-devel gstreamer-devel gstreamer-plugins-base-devel
 		gstreamer-plugins-good liblz4-devel json-glib-devel
 		libpng16-devel
-		waybar swaybg mako ImageMagick wl-clipboard
+		waybar swaybg mako kitty ImageMagick wl-clipboard
 		playerctl wireplumber pulseaudio-utils NetworkManager bluez
 		google-roboto-fonts google-noto-sans-cjk-fonts
+		cascadia-code-fonts
 	)
 	local flags=(install)
 	[[ "${AUTO_YES}" -eq 1 ]] && flags+=(-y)
@@ -391,9 +394,9 @@ install_deps_xbps() {
 		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf-devel glib-devel
 		libepoxy-devel gstreamer1-devel gst-plugins-base1-devel
 		gst-plugins-good1 lz4-devel json-glib-devel libpng-devel
-		Waybar swaybg mako ImageMagick wl-clipboard
+		Waybar swaybg mako kitty ImageMagick wl-clipboard
 		playerctl wireplumber pulseaudio-utils NetworkManager bluez
-		font-roboto-ttf noto-fonts-cjk
+		font-roboto-ttf noto-fonts-cjk font-cascadia-code-ttf
 	)
 	local flags=(-Su)
 	[[ "${AUTO_YES}" -eq 1 ]] && flags+=(-y)
@@ -409,9 +412,9 @@ install_deps_apk() {
 		gtk4.0-dev gtk4-layer-shell-dev gdk-pixbuf-dev glib-dev
 		libepoxy-dev gstreamer-dev gst-plugins-base-dev
 		gst-plugins-good lz4-dev json-glib-dev libpng-dev
-		waybar swaybg mako imagemagick wl-clipboard
+		waybar swaybg mako kitty imagemagick wl-clipboard
 		playerctl wireplumber pulseaudio-utils networkmanager bluez
-		font-roboto font-noto-cjk
+		font-roboto font-noto-cjk font-cascadia-code
 	)
 
 	log_info "使用 apk 安装 Alpine Linux 编译与运行依赖..."
@@ -426,9 +429,9 @@ install_deps_eopkg() {
 		glib2-devel libepoxy-devel gstreamer-1.0-devel
 		gstreamer-1.0-plugins-base-devel gstreamer-1.0-plugins-good
 		lz4-devel json-glib-devel libpng-devel
-		waybar swaybg mako imagemagick wl-clipboard
+		waybar swaybg mako kitty imagemagick wl-clipboard
 		playerctl wireplumber pulseaudio network-manager bluez
-		font-roboto-ttf noto-sans-cjk-ttf
+		font-roboto-ttf noto-sans-cjk-ttf font-cascadia-code-ttf
 	)
 	local flags=(install)
 	[[ "${AUTO_YES}" -eq 1 ]] && flags+=(-y)
@@ -459,10 +462,14 @@ ensure_material_icons_font() {
 	local font_file="${font_dir}/MaterialIconsRound-Regular.otf"
 	local url="https://github.com/google/material-design-icons/raw/master/font/MaterialIconsRound-Regular.otf"
 
-	if command -v fc-list >/dev/null 2>&1 && \
-	   fc-list : family 2>/dev/null | grep -qi "Material Icons Round"; then
-		log_ok "检测到系统已安装 Material Icons Round 字体。"
-		return 0
+	local families=""
+
+	if command -v fc-list >/dev/null 2>&1; then
+		families="$(fc-list : family 2>/dev/null || true)"
+		if grep -qi "Material Icons Round" <<<"${families}"; then
+			log_ok "检测到系统已安装 Material Icons Round 字体。"
+			return 0
+		fi
 	fi
 	if [[ -f "${font_file}" ]]; then
 		return 0
@@ -520,6 +527,94 @@ build_and_install() {
 	log_ok "gamut 已安装至 ${PREFIX}/bin/gamut"
 }
 
+deploy_bundled_assets() {
+	local cfg_root="${XDG_CONFIG_HOME:-${HOME}/.config}"
+	local kitty_dir="${cfg_root}/kitty"
+	local wall_dir="${HOME}/Pictures/Wallpapers"
+	local src_kitty="${PROJECT_DIR}/data/kitty"
+	local src_wall="${PROJECT_DIR}/data/wallpapers/default.png"
+	local dst_wall="${wall_dir}/default.png"
+
+	if [[ -f "${src_kitty}/kitty.conf" && -f "${src_kitty}/theme.conf" ]]; then
+		log_info "正在部署 Kitty 终端外观配置（Cascadia Code + 半透明磨砂 + Catppuccin Mocha）..."
+		if [[ "${DRY_RUN}" -eq 1 ]]; then
+			printf '  [DRY-RUN] install -Dm644 %s/kitty.conf %s/kitty.conf\n' \
+				"${src_kitty}" "${kitty_dir}"
+			printf '  [DRY-RUN] install -Dm644 %s/theme.conf %s/theme.conf\n' \
+				"${src_kitty}" "${kitty_dir}"
+		else
+			mkdir -p "${kitty_dir}"
+			if [[ ! -f "${kitty_dir}/kitty.conf" ]]; then
+				install -Dm644 "${src_kitty}/kitty.conf" "${kitty_dir}/kitty.conf"
+				install -Dm644 "${src_kitty}/theme.conf" "${kitty_dir}/theme.conf"
+			elif ! grep -q "include theme.conf" "${kitty_dir}/kitty.conf" 2>/dev/null; then
+				if [[ ! -f "${kitty_dir}/kitty.conf.pre-gamut.bak" ]]; then
+					cp -a "${kitty_dir}/kitty.conf" "${kitty_dir}/kitty.conf.pre-gamut.bak"
+					log_warn "已备份原有 kitty.conf 至 ${kitty_dir}/kitty.conf.pre-gamut.bak"
+				fi
+				install -Dm644 "${src_kitty}/kitty.conf" "${kitty_dir}/kitty.conf"
+				install -Dm644 "${src_kitty}/theme.conf" "${kitty_dir}/theme.conf"
+			elif [[ ! -f "${kitty_dir}/theme.conf" ]]; then
+				install -Dm644 "${src_kitty}/theme.conf" "${kitty_dir}/theme.conf"
+			fi
+		fi
+	fi
+
+	if [[ -f "${src_wall}" ]]; then
+		log_info "正在部署默认静态壁纸至 ${dst_wall}..."
+		if [[ "${DRY_RUN}" -eq 1 ]]; then
+			printf '  [DRY-RUN] install -Dm644 %s %s\n' "${src_wall}" "${dst_wall}"
+		elif [[ ! -f "${dst_wall}" ]]; then
+			install -Dm644 "${src_wall}" "${dst_wall}"
+		fi
+	fi
+}
+
+ensure_niri_autostart() {
+	local bin="$1"
+	local cfg_root="${XDG_CONFIG_HOME:-${HOME}/.config}"
+	local niri_cfg="${cfg_root}/niri/config.kdl"
+	local def_wall="${HOME}/Pictures/Wallpapers/default.png"
+	local need_inc=0
+	local need_wb=0
+	local need_sd=0
+	local need_swaybg=0
+
+	[[ -f "${niri_cfg}" ]] || return 0
+	grep -q 'include "material-shell.kdl"' "${niri_cfg}" 2>/dev/null || need_inc=1
+	grep -q 'spawn-at-startup "waybar"' "${niri_cfg}" 2>/dev/null || need_wb=1
+	grep -q -- '--shell-daemon' "${niri_cfg}" 2>/dev/null || need_sd=1
+	if [[ -f "${def_wall}" ]] && ! grep -q 'swaybg' "${niri_cfg}" 2>/dev/null; then
+		need_swaybg=1
+	fi
+
+	if [[ "${need_inc}" -eq 0 && "${need_wb}" -eq 0 && \
+	      "${need_sd}" -eq 0 && "${need_swaybg}" -eq 0 ]]; then
+		return 0
+	fi
+
+	log_info "正在为现有 ~/.config/niri/config.kdl 补充 Material Shell 自启与主题引入..."
+	if [[ "${DRY_RUN}" -eq 1 ]]; then
+		printf '  [DRY-RUN] patch %s (waybar=%d shell-daemon=%d swaybg=%d include=%d)\n' \
+			"${niri_cfg}" "${need_wb}" "${need_sd}" "${need_swaybg}" "${need_inc}"
+		return 0
+	fi
+
+	if [[ ! -f "${niri_cfg}.pre-gamut.bak" ]]; then
+		cp -a "${niri_cfg}" "${niri_cfg}.pre-gamut.bak"
+		log_warn "已备份原有 Niri 配置至 ${niri_cfg}.pre-gamut.bak"
+	fi
+	{
+		printf '\n// Added by Material Shell (gamut) installer\n'
+		[[ "${need_wb}" -eq 1 ]] && printf 'spawn-at-startup "waybar"\n'
+		[[ "${need_swaybg}" -eq 1 ]] && \
+			printf 'spawn-at-startup "swaybg" "-m" "fill" "-i" "%s"\n' "${def_wall}"
+		[[ "${need_sd}" -eq 1 ]] && \
+			printf 'spawn-at-startup "%s" "--shell-daemon"\n' "${bin}"
+		[[ "${need_inc}" -eq 1 ]] && printf 'include "material-shell.kdl"\n'
+	} >>"${niri_cfg}"
+}
+
 apply_shell_now() {
 	local bin="${PREFIX}/bin/gamut"
 
@@ -529,8 +624,11 @@ apply_shell_now() {
 		return 0
 	fi
 
-	log_info "正在部署 Waybar / Niri / Mako 配置并生成应用圆形图标..."
+	deploy_bundled_assets
+
+	log_info "正在部署 Waybar / Niri / Mako / Kitty 配置、默认壁纸与圆形图标..."
 	run_cmd "${bin}" --deploy
+	ensure_niri_autostart "${bin}"
 	run_cmd "${bin}" --auto-icons --apply-icons || true
 
 	if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${NIRI_SOCKET:-}" ]]; then
@@ -538,15 +636,17 @@ apply_shell_now() {
 		return 0
 	fi
 
-	log_info "正在平滑重启壳层守护与顶栏使整机配置立即生效..."
+	log_info "正在平滑重启壳层守护、顶栏与桌面壁纸使整机配置立即生效..."
 	if [[ "${DRY_RUN}" -eq 1 ]]; then
 		printf '  [DRY-RUN] pkill -TERM -x gamut || true\n'
 		printf '  [DRY-RUN] systemd-run --user --collect %s --shell-daemon\n' "${bin}"
 		printf '  [DRY-RUN] %s --launch-bar\n' "${bin}"
+		printf '  [DRY-RUN] pgrep -u %s -x swaybg || %s --apply-wallpaper\n' "${UID}" "${bin}"
+		printf '  [DRY-RUN] pkill -USR1 -u %s -x kitty || true\n' "${UID}"
 		return 0
 	fi
 
-	pkill -TERM -x gamut >/dev/null 2>&1 || true
+	pkill -TERM -u "${UID}" -x gamut >/dev/null 2>&1 || true
 	sleep 0.4
 	if command -v systemd-run >/dev/null 2>&1; then
 		systemd-run --user --collect \
@@ -559,8 +659,12 @@ apply_shell_now() {
 	else
 		setsid -f "${bin}" --shell-daemon >/dev/null 2>&1 </dev/null
 	fi
-	sleep 0.6
+	sleep 0.8
 	"${bin}" --launch-bar >/dev/null 2>&1 || "${bin}" --apply >/dev/null 2>&1 || true
+	if ! pgrep -u "${UID}" -x swaybg >/dev/null 2>&1; then
+		"${bin}" --apply-wallpaper >/dev/null 2>&1 || true
+	fi
+	pkill -USR1 -u "${UID}" -x kitty >/dev/null 2>&1 || true
 	log_ok "Material Shell 已全部部署并立即生效！"
 }
 
