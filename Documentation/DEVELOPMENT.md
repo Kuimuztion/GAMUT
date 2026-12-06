@@ -27,6 +27,7 @@
    - **禁止硬编码用户名、`/home/<user>` 或特定显示器分辨率**：路径一律经 `g_get_home_dir()` / `g_get_user_config_dir()` / `g_get_user_cache_dir()` / `g_get_user_data_dir()` 拼接；窗口与渲染尺寸统一经 `ms_ui_monitor_logical_size()` 与 `ms_fit_fbo_size()` 适配。
    - **禁止 locale 敏感的浮点读写**：生成 CSS / Niri KDL / 配置串或解析外部资产中的小数时，一律使用 `ms_ascii_fmt_double()` 与 `ms_parse_ascii_floats()`，不得直接调用受 `LC_NUMERIC` 影响的 `snprintf("%.2f")` 或 `sscanf("%f")`。
    - **跨线程 UI 更新必须带生命周期守卫**：任何 `GThread` 或异步回调均不得裸传 UI 上下文指针，须使用原子 `refcnt` + `alive` 守卫结构体。
+   - **PNG 解码与内存纪律**：PNG 探测/解码/缩放/落盘优先复用 `include/thumbs.h` 提供的纯 C `libpng16` 原语（`ms_png_*`），避免在 Fedora 等启用 `libglycin-2` 沙盒的系统上引入多余线程与 `memfd` 碎片；批量解码或关闭重型列表/浮层后须及时释放纹理缓存并调用 `ms_trim_heap()`。
    - **后台子进程不留僵尸**：无需等待退出码的常驻/脱管子进程使用 `G_SPAWN_DEFAULT` 派生，避免误用 `G_SPAWN_DO_NOT_REAP_CHILD` 导致 `<defunct>` 泄漏。
 
 ---
@@ -47,7 +48,7 @@
 ### 2.2 新增一个设置中心导航页
 1. 在 `include/` 与 `src/` 中成对创建 `include/<name>_ui.h` 与 `src/<name>_ui.c`。
 2. 将 `src/<name>_ui.c` 追加到 [Makefile](../Makefile) 的 `UI_SRCS` 列表中。
-3. 在 `src/app.c` 中注册左侧 Navigation Rail 条目、懒加载/空闲预建钩子与 `ms_app_sync` 刷新回调，并在 `src/main.c` 的 `--page` 路由表中补充页名映射。
+3. 在 `src/app.c` 中注册左侧 Navigation Rail 条目、按需懒建钩子（不要在启动空闲期预建未访问页面）与 `ms_app_sync` 刷新回调，并在 `src/main.c` 的 `--page` 路由表中补充页名映射；如页面持有大量图片纹理，返回首页时应主动销毁卡片并调用 `ms_trim_heap()`。
 4. 遵循 `ms-tile` / `ms-tile-single` / `ms-group-title` CSS 类名（定义在 `src/theme_css.c`），保持 Material 3 视觉统一。
 
 ### 2.3 新增一个零 GTK 核心模块并接入测试
@@ -107,6 +108,10 @@ LC_ALL=de_DE.UTF-8 ./build/test_core
 
 # 5. 若改动了 Niri KDL 生成逻辑，使用 niri 校验语法
 niri validate -c ~/.config/material-shell/generated/niri/material-shell.kdl
+
+# 6. 若改动了多发行版安装脚本，检查语法、shellcheck 与 dry-run 识别
+bash -n scripts/install.sh && shellcheck -S warning scripts/install.sh
+./scripts/install.sh --dry-run --yes
 ```
 
 ---

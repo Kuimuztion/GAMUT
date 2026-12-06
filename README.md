@@ -17,7 +17,8 @@
 sudo dnf install \
   gcc make pkgconf-pkg-config \
   gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel glib2-devel \
-  wayland-devel libepoxy-devel gstreamer1-devel gstreamer1-plugins-base-devel \
+  wayland-devel wayland-protocols-devel libepoxy-devel libpng-devel \
+  gstreamer1-devel gstreamer1-plugins-base-devel \
   lz4-devel json-glib-devel librsvg2
 
 # 2. 核心运行依赖、GStreamer 基础解码器与字体
@@ -39,7 +40,8 @@ sudo dnf install \
 # 1. 编译依赖（wayland 包已包含 wayland-scanner）
 sudo pacman -S --needed \
   base-devel pkgconf gtk4 gtk4-layer-shell gdk-pixbuf2 wayland \
-  libepoxy gstreamer gst-plugins-base-libs lz4 json-glib librsvg
+  wayland-protocols libepoxy libpng gstreamer gst-plugins-base-libs \
+  lz4 json-glib librsvg
 
 # 2. 核心运行依赖、视频解码插件与字体
 sudo pacman -S --needed \
@@ -63,7 +65,7 @@ sudo apt update
 sudo apt install \
   build-essential pkg-config \
   libgtk-4-dev libgtk4-layer-shell-dev libgdk-pixbuf-2.0-dev \
-  libwayland-dev libwayland-bin libepoxy-dev \
+  libwayland-dev libwayland-bin wayland-protocols libepoxy-dev libpng-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   liblz4-dev libjson-glib-dev librsvg2-common
 
@@ -87,7 +89,32 @@ sudo apt install \
 
 ---
 
-## 编译、测试与安装
+## 一键安装脚本（多发行版自动识别）
+
+项目提供 [scripts/install.sh](./scripts/install.sh) 一键完成依赖拉取、编译、整机安装与立即应用：
+
+- 自动解析 `/etc/os-release` 识别 **Arch 系**（Arch / CachyOS / EndeavourOS / Manjaro 等 → `pacman`）、**RHEL/Fedora 系**（Fedora / RHEL / Rocky / Alma / CentOS 等 → `dnf5`/`dnf`）、**Ubuntu/Debian 系**（`apt`）、**Gentoo 系**（`emerge`）、**openSUSE**（`zypper`）、**Void**（`xbps-install`）、**Alpine**（`apk`）与 **Solus**（`eopkg`）。
+- 仅在无法自动识别发行版时才提示手动输入包管理器名称（如 `dnf`）；自动识别成功则直接执行。
+
+```bash
+git clone git@github.com:Kuimuztion/GAMUT.git
+cd GAMUT
+
+# 一键安装依赖、编译至 /usr/local 并立即部署生效
+./scripts/install.sh
+
+# 可选：同时为「软件与控制中心」配置免密包管理 sudoers 规则
+./scripts/install.sh --setup-sudo
+
+# 可选：先预览将执行的全部命令（不修改系统）
+./scripts/install.sh --dry-run
+```
+
+> 如仅需单独配置软件与控制中心（`gamut --hub`）的免密包管理权限，可在安装后运行 `./scripts/setup-pkg-sudo.sh`。
+
+---
+
+## 手动编译、测试与安装
 
 ```bash
 git clone git@github.com:Kuimuztion/GAMUT.git
@@ -136,12 +163,17 @@ gamut --shell-daemon
 
 ```bash
 gamut --page icons              # 直接打开指定设置页（如 icons / layout / sys）
+gamut --hub [页名]              # 打开软件与系统控制中心（updates/search/remove/network/bluetooth）
 gamut --launcher                # 切换应用启动器
-gamut --calendar                # 切换下拉日历
-gamut --notifications           # 切换通知中心面板
-gamut --clipboard               # 切换剪贴板历史面板
-gamut --devices                 # 切换设备与分区面板
-gamut --dock-toggle             # 呼出/收回底部任务栏
+gamut --calendar                # 切换下拉日历（含 M3 12 瓣花瓣模拟表盘）
+gamut --notifications           # 切换左上角通知中心面板
+gamut --clipboard               # 切换左上角剪贴板历史面板
+gamut --devices                 # 切换左上角设备与分区面板
+gamut --network                 # 切换右上角网络管理浮层
+gamut --bluetooth               # 切换右上角蓝牙管理浮层
+gamut --audio                   # 切换右上角音频控制浮层
+gamut --dock-toggle             # 呼出/收回任务栏（支持底部 / 左侧 / 右侧停靠）
+gamut --icon-style <color|material> # 切换原色圆形图标或 Material You 单色圆标
 gamut --wallpaper-daemon        # 运行 Wayland 多屏动态壁纸守护
 gamut --live-wallpaper <目录>   # 切换指定 Wallpaper Engine 动态壁纸目录
 gamut --rotate-wallpaper        # 按当前壁纸模式随机轮换一张壁纸
@@ -188,12 +220,14 @@ gamut --apply-icons             # 扫描并将圆形图标写入 ~/.local/share/
    - 动态壁纸功能当前处于 **Beta** 阶段，不依赖第三方壁纸工具；**对于部分场景（Scene）类型的壁纸不一定完美兼容**。
    - 场景壁纸需要支持 OpenGL 3.3 Core 的 GPU 驱动；视频壁纸依赖 GStreamer 解码插件（如播放 MP4 无画面，请确认已安装对应发行版的 `gstreamer1-plugin-libav` / `gst-libav` / `gstreamer1.0-libav` 或 `openh264`）。
    - 定时自动更换壁纸（可选 `2 / 6 / 10 / 20 / 30` 分钟，默认 `10` 分钟）依赖 `--shell-daemon` 保持运行；动态壁纸仅在切换时根据静态封面采样一次主题色。
-4. **常驻守护与可选工具**：
+4. **常驻守护、软件中心免密与可选工具**：
    - 重新编译二进制后，已在后台运行的 `--shell-daemon` 与 `--wallpaper-daemon` 需重启才会加载新可执行文件。
-   - 「系统」设置页中的声音输出/麦克风控制依赖 `wireplumber`（`wpctl`），网络依赖 `nmcli`，蓝牙依赖 `bluetoothctl`，亮度依赖 `brightnessctl` / `ddcutil`；缺少可选工具时对应项会自动降级。
-5. **快捷键修改范围与应用图标还原**：
+   - 顶栏模块显隐、样式及明暗切换采用零闪烁无感热更新（由 `shell-daemon` 实时槽位与 Waybar `SIGUSR2` 驱动）；任务栏支持**底部 / 左侧 / 右侧**三向停靠与自动隐藏原生 Layer-Shell 平滑滑出；静态壁纸切换自带右上角圆形扩张过渡动画。
+   - 软件与系统控制中心（`Mod+H` / `gamut --hub`）自动适配当前发行版的原生包管理器（DNF5 / DNF / Pacman / APT / Zypper / Portage / APK / XBPS）；如需免密码执行更新/安装/卸载，可运行 `./scripts/setup-pkg-sudo.sh` 写入精确范围的 sudoers 规则。
+   - 声音输出/麦克风控制依赖 `wireplumber`（`wpctl`），网络依赖 `nmcli`，蓝牙依赖 `bluetoothctl`，亮度依赖 `brightnessctl` / `ddcutil`；缺少可选工具时对应项会自动降级。
+5. **快捷键修改范围与应用图标风格/还原**：
    - 「快捷键」页仅就地修改 `~/.config/niri/config.kdl` 中的 `binds { ... }` 块，并在写入前执行 `niri validate` 校验语法。
-   - 覆写应用图标前会自动把原 `.desktop` 的 `Icon=` 备份到 `~/.config/material-shell/icon-backups.ini`，可随时在设置页一键还原。
+   - 应用图标支持**原色圆形图标**与随动态取色自动着色的 **Material You 单色圆标**两种风格；覆写 `.desktop` 前会自动把原 `Icon=` 备份到 `~/.config/material-shell/icon-backups.ini`，可随时在设置页一键还原。
 
 ---
 
@@ -206,6 +240,7 @@ gamut --apply-icons             # 扫描并将圆形图标写入 ~/.local/share/
 | `Mod+Shift+E` | 打开 `dolphin` 文件管理器 |
 | `Mod+B` | 打开 Google Chrome (`google-chrome-stable`) |
 | `Mod+X` | 切换 Material 3 应用启动器 |
+| `Mod+H` | 打开软件与系统控制中心（更新 / 安装 / 卸载 / 网络 / 蓝牙） |
 | `Mod+Q` | 关闭当前聚焦窗口 |
 | `Mod+Left` / `Mod+Right` / `Mod+滚轮` | 切换左/右侧窗口列 |
 | `Mod+F` | 最大化/还原当前列宽 |
@@ -226,8 +261,9 @@ GAMUT/
 ├── LICENSE                  # GPL-3.0-only 开源许可证
 ├── README.md / README.en.md # 中/英文说明文档
 ├── Documentation/           # 开发者与维护文档（架构、全量模块索引、开发指南）
-├── include/                 # 项目头文件（39 个 .h，构建通过 -Iinclude 引入）
-├── src/                     # 项目源文件（40 个 .c，分为 CORE_SRCS 与 UI_SRCS）
+├── scripts/                 # 多发行版一键安装脚本 (install.sh) 与软件中心免密配置 (setup-pkg-sudo.sh)
+├── include/                 # 项目头文件（47 个 .h，构建通过 -Iinclude 引入）
+├── src/                     # 项目源文件（48 个 .c，分为 24 个 CORE_SRCS 与 24 个 UI_SRCS）
 ├── tests/                   # 核心单元测试（test_core.c）
 ├── protocols/               # wlr-gamma-control & wlr-screencopy Wayland 协议 XML
 └── data/                    # 应用 .desktop 与 SVG 图标资源

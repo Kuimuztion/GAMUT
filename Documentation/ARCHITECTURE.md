@@ -4,11 +4,11 @@
 
 在 [Makefile](../Makefile) 中，全部 C 源文件被严格拆分为两层：
 
-1. **`CORE_SRCS`（21 个纯核心模块）**
+1. **`CORE_SRCS`（24 个纯核心模块）**
    - 严禁依赖 GTK4 窗口/控件或 OpenGL 上下文（除 `we_puppet.c` / `we_particles.c` 内部 GL 绘制函数外，所有数据解析与物理步进接口均可脱离窗口系统独立运行）。
-   - 直接链接至单元测试可执行文件 `build/test_core`（以及 Debug/ASan/UBSan 变体），保证配置解析、色板算法、配置文件生成、快捷键重写、Niri 事件流、二进制资产解码与安全边界均可在无显示服务器的终端环境下自动验证。
-2. **`UI_SRCS`（19 个界面、渲染与守护模块）**
-   - 负责 GTK4 设置中心、Wayland `wlr-layer-shell` 桌面浮层、Cairo 矢量预览以及 OpenGL 3.3 动态壁纸渲染。
+   - 直接链接至单元测试可执行文件 `build/test_core`（以及 Debug/ASan/UBSan 变体），保证配置解析、色板算法、无闪顶栏实时槽位、配置文件生成、多发行版包管理与网络/蓝牙后端、快捷键重写、Niri 事件流、二进制资产解码与纯 C `libpng16` 管线均可在无显示服务器的终端环境下自动验证。
+2. **`UI_SRCS`（24 个界面、渲染与守护模块）**
+   - 负责 GTK4 设置中心、软件与系统控制中心（`--hub`）、Wayland `wlr-layer-shell` 桌面浮层与右上角圆形切壁纸过渡、Material 3 矢量控件（如 12 瓣花瓣表盘）以及 OpenGL 3.3 动态壁纸渲染。
    - 所有头文件均统一放在 `include/` 下，由 `Makefile` 以 `-Iinclude`（而非 `-isystem`）引入，确保项目头文件本身同样受严格告警标志检查；外部依赖与 `build/gen/` 生成头文件则使用 `-isystem` 隔离第三方告警。
 
 ---
@@ -21,32 +21,37 @@
                        +-------------------------------------------+
                        |           gamut (统一二进制入口)            |
                        +-------------------------------------------+
-                          |                |                     |
-      (默认无参 / --page)  |  (--shell-daemon)            (--wallpaper-daemon)
-                          v                v                     v
-              +----------------+   +--------------------+   +-----------------------+
-              | GTK4 设置中心   |   | 统一壳层常驻守护    |   | 多屏动态壁纸渲染守护   |
-              | (Cairo GSK)    |   | (Cairo GSK)        |   | (OpenGL 3.3 GSK/GL)   |
-              +----------------+   +--------------------+   +-----------------------+
-                     |                |   |   |   |   |                 |
-                     |                |   |   |   |   |          每个显示器 1 个
-                     |                |   |   |   |   |       Layer-Shell BACKGROUND
-                     |                |   |   |   |   |      GtkGLArea (namespace=
-                     |                |   |   |   |   |        "wallpaper")
-                     |                |   |   |   |   |
-                     |                |   |   |   |   +-- 定时壁纸随机轮换定时器
-                     |                |   |   |   +------ 应用图标后台巡检线程
-                     |                |   |   +---------- Wayland Gamma 护眼线程
-                     |                |   +-------------- Niri 递归工作区紧缩线程
-                     |                +------------------ Dock / 日历 / 启动器 / 快捷面板
-                     |
-                     +--- 修改配置 -> settings.ini -> render.c 生成配置 -> 热重载
+                        |             |                 |                 |
+       (默认无参/--page) |   (--hub)   | (--shell-daemon)                  | (--wallpaper-daemon)
+                        v             v                 v                 v
+             +---------------+ +-------------+ +--------------------+ +-----------------------+
+             | GTK4 设置中心  | | 软件与控制  | | 统一壳层常驻守护    | | 多屏动态壁纸渲染守护   |
+             | (Cairo GSK)   | | 中心(Cairo) | | (Cairo GSK)        | | (OpenGL 3.3 GSK/GL)   |
+             +---------------+ +-------------+ +--------------------+ +-----------------------+
+                    |                               |  |  |  |  |  |                 |
+                    |                               |  |  |  |  |  |          每个显示器 1 个
+                    |                               |  |  |  |  |  |       Layer-Shell BACKGROUND
+                    |                               |  |  |  |  |  |      GtkGLArea (namespace=
+                    |                               |  |  |  |  |  |        "wallpaper")
+                    |                               |  |  |  |  |  |
+                    |                               |  |  |  |  |  +-- 定时壁纸轮换 + 圆形切壁纸幕布
+                    |                               |  |  |  |  +------ 顶栏无闪实时槽位 (bar_live)
+                    |                               |  |  |  +---------- 单线程应用图标巡检 (icon_watch)
+                    |                               |  |  +-------------- Wayland Gamma 护眼线程
+                    |                               |  +------------------ Niri 递归工作区紧缩线程
+                    |                               +---------------------- 常驻 Dock/快捷监听 + 懒建浮层
+                    |
+                    +--- 修改配置 -> settings.ini -> render.c 生成配置 -> 无闪热重载
 ```
 
-### 内存与响应优化机制
-- **分配器启动调优**：`src/main.c` 首行即调用 `ms_tune_allocator()`（位于 `src/shell_ipc.c`），通过 `mallopt()` 限制 glibc 多线程 Arena 上限为 2 并收紧 `mmap`/trim 阈值，防止后台缩略图/解码线程长期滞留几十 MiB 匿名堆区；批处理结束后主动调用 `ms_trim_heap()` 归还空闲页。
-- **GSK 渲染后端隔离**：除 `--wallpaper-daemon` 明确需要 GPU OpenGL 上下文外，设置中心与 `--shell-daemon` 默认选择轻量化 Cairo GSK 后端，显著降低常驻内存与显存占用。
-- **快捷键 `<5ms` IPC 快速路径**：触发 `--launcher`、`--calendar`、`--notifications`、`--clipboard`、`--devices`、`--dock-toggle` 等高频浮层命令时，`main.c` 在初始化 GTK 之前直接通过 `$XDG_RUNTIME_DIR/material-shell-daemon.sock`（200ms 超时）唤醒常驻守护完成显隐切换。
+### 内存、动画与响应优化机制
+- **分配器启动调优**：`src/main.c` 首行即调用 `ms_tune_allocator()`（位于 `src/shell_ipc.c`），通过 `mallopt()` 将 glibc 多线程 Arena 上限固定为 `2`，并将 `M_MMAP_THRESHOLD` 与 `M_TRIM_THRESHOLD` 收紧至 `64 KiB`，使所有 `>= 64 KiB` 的临时图像与画布缓冲在 `free()` 时直接通过 `munmap()` 归还内核；浮层收起与页面退出时主动调用 `ms_trim_heap()`。
+- **纯 C `libpng16` 直解管线**：`thumbs.c` 提供 `ms_png_probe_size()` / `ms_png_load_pixbuf()` / `ms_png_load_scaled()` / `ms_png_save_pixbuf()`，全链路 PNG 场景（缩略图、圆形/Material 单色图标、壁纸取色、剪贴板预览、流式壁纸过渡）绕开 Fedora `libglycin-2` 沙盒加载器，大幅削减后台线程与 `memfd` 碎片。
+- **浮层懒加载、45 秒空闲回收与延迟渲染**：`--shell-daemon` 冷启动仅常驻 Dock 与剪贴板/通知后台监听（快捷中心延后渲染卡片与图片缩略图至点击展开瞬间，关闭即清空缓存）；日历、应用启动器与右上控制浮层按需首次构建，收起闲置 45 秒后自动卸载控件与图标缓存；设置中心 9 大页面按需构建，离开壁纸/图标管理页即清理画廊纹理。
+- **GSK 渲染后端隔离**：除 `--wallpaper-daemon` 明确需要 GPU OpenGL 上下文外，设置中心、软件控制中心与 `--shell-daemon` 默认选择轻量化 Cairo GSK 后端。
+- **快捷键 `<5ms` IPC 快速路径**：触发 `--launcher`、`--calendar`、`--notifications`、`--clipboard`、`--devices`、`--network`、`--bluetooth`、`--audio`、`--dock-toggle` 以及静态壁纸过渡 `wallfade:<path>` 时，经 `$XDG_RUNTIME_DIR/material-shell-daemon.sock`（200ms 超时）瞬时唤醒常驻守护执行。
+- **零闪烁顶栏热更新 (`bar_live.c`)**：Waybar 模块槽位内容写入 tmpfs（`$XDG_RUNTIME_DIR/material-shell/bar/`），模块显隐与数据刷新经 `SIGRTMIN+10..16` 与 `SIGUSR2` 实时推送，避免频繁重启 Waybar 造成顶栏闪烁。
+- **零虚影原生 Dock 位移 & 零停顿圆形切壁纸**：Dock 采用 `120Hz` 单调时钟调用 `gtk_layer_set_margin()` + `wl_surface_commit()` 整体移动 Wayland 表面（支持底部/左侧/右侧三向停靠）；静态壁纸切换经守护内后台线程单图解码（0.02ms JPEG SOF 头探测 + 流式 `libpng16`），在 `LAYER_BOTTOM` 透明幕布上从右上角 `(w, 0)` 平滑扩张为圆形扫过全屏，覆盖完成后静默切换 `swaybg` 并立刻销毁画布（0 MiB 常驻开销）。
 
 ---
 
@@ -84,8 +89,10 @@ struct ms_palette + struct ms_config (config.c: 钳位 + settings.ini 持久化)
 | `~/.config/material-shell/icon-backups.ini` | 应用 `.desktop` 原始 `Icon=` 备份表（支持一键还原） | `icons.c` |
 | `~/.config/material-shell/icon-verified.ini` | 应用图标合规核验持久化缓存（配置/环境签名跳过） | `icon_watch.c` |
 | `~/.cache/material-shell/notif-history.ini` | 通知中心持久化历史 | `panel_core.c` |
-| `~/.cache/material-shell/thumbs/` | FNV-1a 磁盘缩略图缓存（原子 rename 写入） | `thumbs.c` |
+| `~/.cache/material-shell/thumbs/` | FNV-1a 磁盘缩略图缓存（`libpng16` / 原子 rename 写入） | `thumbs.c` |
+| `~/.cache/material-shell/last-wallpaper.txt` | 最近一次应用的静态壁纸路径（判定是否触发圆形扩张过渡） | `render.c` |
 | `~/.cache/material-shell/*.pid` | 托管进程 PID 记录（`shell-daemon` / `wallpaper-daemon` / `waybar` / `swaybg` 等） | `render.c` / `wall_lib.c` |
+| `$XDG_RUNTIME_DIR/material-shell/bar/` | Waybar 无闪热更新实时槽位文件目录（tmpfs 零磁盘写入） | `bar_live.c` |
 | `$XDG_RUNTIME_DIR/material-shell-daemon.sock` | 统一壳层守护 Unix 控制套接字 | `shell_ipc.c` / `shell_daemon.c` |
 | `$XDG_RUNTIME_DIR/material-shell-wallpaper.sock` | 动态壁纸守护 Unix 控制套接字 | `wall_lib.c` / `wall_daemon.c` |
 | `~/Pictures/Wallpapers/` | 静态壁纸递归扫描默认目录 | `wall_lib.c` |

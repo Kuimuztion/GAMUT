@@ -17,7 +17,8 @@
 sudo dnf install \
   gcc make pkgconf-pkg-config \
   gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel glib2-devel \
-  wayland-devel libepoxy-devel gstreamer1-devel gstreamer1-plugins-base-devel \
+  wayland-devel wayland-protocols-devel libepoxy-devel libpng-devel \
+  gstreamer1-devel gstreamer1-plugins-base-devel \
   lz4-devel json-glib-devel librsvg2
 
 # 2. Core runtime dependencies, GStreamer base codecs & fonts
@@ -39,7 +40,8 @@ sudo dnf install \
 # 1. Build dependencies (`wayland` includes `wayland-scanner`)
 sudo pacman -S --needed \
   base-devel pkgconf gtk4 gtk4-layer-shell gdk-pixbuf2 wayland \
-  libepoxy gstreamer gst-plugins-base-libs lz4 json-glib librsvg
+  wayland-protocols libepoxy libpng gstreamer gst-plugins-base-libs \
+  lz4 json-glib librsvg
 
 # 2. Core runtime dependencies, video codec plugins & fonts
 sudo pacman -S --needed \
@@ -63,7 +65,7 @@ sudo apt update
 sudo apt install \
   build-essential pkg-config \
   libgtk-4-dev libgtk4-layer-shell-dev libgdk-pixbuf-2.0-dev \
-  libwayland-dev libwayland-bin libepoxy-dev \
+  libwayland-dev libwayland-bin wayland-protocols libepoxy-dev libpng-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   liblz4-dev libjson-glib-dev librsvg2-common
 
@@ -87,7 +89,32 @@ sudo apt install \
 
 ---
 
-## Build, Test & Install
+## One-Click Multi-Distro Installer
+
+Use [scripts/install.sh](./scripts/install.sh) to automatically install dependencies, build, install system-wide, and apply GAMUT right away:
+
+- Auto-detects the distro via `/etc/os-release`: **Arch family** (`pacman`), **RHEL/Fedora family** (`dnf5`/`dnf`), **Ubuntu/Debian family** (`apt`), **Gentoo family** (`emerge`), **openSUSE** (`zypper`), **Void** (`xbps-install`), **Alpine** (`apk`), and **Solus** (`eopkg`).
+- Only prompts interactively for a package manager name (e.g. `dnf`) if auto-detection fails; skips the prompt automatically when detected.
+
+```bash
+git clone git@github.com:Kuimuztion/GAMUT.git
+cd GAMUT
+
+# Install dependencies, build, install to /usr/local, and apply immediately
+./scripts/install.sh
+
+# Optional: also configure passwordless sudo rules for the Software & Control Hub
+./scripts/install.sh --setup-sudo
+
+# Optional: preview every command without mutating the system
+./scripts/install.sh --dry-run
+```
+
+> To configure passwordless package management for `gamut --hub` separately after installation, run `./scripts/setup-pkg-sudo.sh`.
+
+---
+
+## Manual Build, Test & Install
 
 ```bash
 git clone git@github.com:Kuimuztion/GAMUT.git
@@ -136,12 +163,17 @@ Common CLI flags:
 
 ```bash
 gamut --page icons              # Open a specific settings page directly (e.g. icons, layout, sys)
+gamut --hub [tab]               # Open Software & Control Hub (updates/search/remove/network/bluetooth)
 gamut --launcher                # Toggle the App Launcher
-gamut --calendar                # Toggle the Calendar popup
-gamut --notifications           # Toggle the Notification Center panel
-gamut --clipboard               # Toggle the Clipboard History panel
-gamut --devices                 # Toggle the Drives & Devices panel
-gamut --dock-toggle             # Show/hide the bottom Dock
+gamut --calendar                # Toggle the Calendar popup (with M3 12-petal analog clock)
+gamut --notifications           # Toggle the top-left Notification Center panel
+gamut --clipboard               # Toggle the top-left Clipboard History panel
+gamut --devices                 # Toggle the top-left Drives & Devices panel
+gamut --network                 # Toggle the top-right Network popup
+gamut --bluetooth               # Toggle the top-right Bluetooth popup
+gamut --audio                   # Toggle the top-right Audio control popup
+gamut --dock-toggle             # Show/hide the Dock (supports bottom / left / right edges)
+gamut --icon-style <color|material> # Switch between colored circular and Material You monochrome icons
 gamut --wallpaper-daemon        # Run the multi-monitor Wayland live wallpaper daemon
 gamut --live-wallpaper <dir>    # Switch to a Wallpaper Engine workshop directory
 gamut --rotate-wallpaper        # Pick a random wallpaper in the active mode
@@ -188,12 +220,14 @@ gamut --apply-icons             # Scan and apply icons to ~/.local/share/applica
    - Live wallpaper support is **Beta** and requires no third-party wallpaper tools; **some Scene-type Wallpaper Engine wallpapers may not be fully compatible**.
    - Scene wallpapers require an OpenGL 3.3 Core capable GPU driver; video wallpapers rely on GStreamer decoder plugins (if an MP4 plays blank, verify `gstreamer1-plugin-libav` / `gst-libav` / `gstreamer1.0-libav` or `openh264` is installed).
    - Scheduled random wallpaper rotation (`2 / 6 / 10 / 20 / 30` minutes; default `10` minutes) requires `--shell-daemon` to be running. Live wallpapers extract Material 3 theme colors once from their static cover image upon selection.
-4. **Background Daemons & Optional Utilities**:
+4. **Background Daemons, Software Hub & Optional Utilities**:
    - After rebuilding from source, restart any already-running `--shell-daemon` or `--wallpaper-daemon` processes to load the newly compiled binary.
+   - Top bar module visibility, styling, and light/dark theme switches update seamlessly without flickering via live slots in `--shell-daemon` and Waybar `SIGUSR2`. The Dock supports **bottom / left / right** edge docking with smooth native layer-shell edge sliding, and static wallpaper switches animate via a top-right circular reveal wipe.
+   - The Software & Control Hub (`Mod+H` / `gamut --hub`) automatically detects the host package manager (DNF5 / DNF / Pacman / APT / Zypper / Portage / APK / XBPS). Run `./scripts/setup-pkg-sudo.sh` to grant tightly scoped passwordless sudo rules if desired.
    - Audio output/microphone controls use `wireplumber` (`wpctl`), network uses `nmcli`, Bluetooth uses `bluetoothctl`, and display brightness uses `brightnessctl` / `ddcutil`. Missing optional tools degrade gracefully.
-5. **Keybindings Scope & Icon Restoration**:
+5. **Keybindings Scope & Icon Styles / Restoration**:
    - The Keybindings page only updates the `binds { ... }` block inside `~/.config/niri/config.kdl` after verifying syntax via `niri validate`.
-   - Before overriding any `.desktop` entry in `~/.local/share/applications/`, the original `Icon=` field is backed up to `~/.config/material-shell/icon-backups.ini` for one-click restoration.
+   - App icons support both **colored circular** and dynamic-palette **Material You monochrome circular** styles. Before overriding any `.desktop` entry in `~/.local/share/applications/`, the original `Icon=` field is backed up to `~/.config/material-shell/icon-backups.ini` for one-click restoration.
 
 ---
 
@@ -206,6 +240,7 @@ gamut --apply-icons             # Scan and apply icons to ~/.local/share/applica
 | `Mod+Shift+E` | Open `dolphin` file manager |
 | `Mod+B` | Open Google Chrome (`google-chrome-stable`) |
 | `Mod+X` | Toggle Material 3 App Launcher |
+| `Mod+H` | Open Software & Control Hub (Updates / Search / Remove / Network / Bluetooth) |
 | `Mod+Q` | Close focused window |
 | `Mod+Left` / `Mod+Right` / `Mod+Wheel` | Focus column left / right |
 | `Mod+F` | Toggle maximize column |
@@ -226,8 +261,9 @@ GAMUT/
 ├── LICENSE                  # GPL-3.0-only license
 ├── README.md / README.en.md # Chinese & English documentation
 ├── Documentation/           # Architecture, full module index & development guide
-├── include/                 # Project C headers (39 .h files, passed via -Iinclude)
-├── src/                     # Project C17 sources (40 .c files: CORE_SRCS & UI_SRCS)
+├── scripts/                 # Multi-distro installer (install.sh) & passwordless sudo setup (setup-pkg-sudo.sh)
+├── include/                 # Project C headers (47 .h files, passed via -Iinclude)
+├── src/                     # Project C17 sources (48 .c files: 24 CORE_SRCS & 24 UI_SRCS)
 ├── tests/                   # Core unit tests (test_core.c)
 ├── protocols/               # wlr-gamma-control & wlr-screencopy Wayland XML protocols
 └── data/                    # Desktop entry & SVG icon assets
