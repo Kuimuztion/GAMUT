@@ -1045,9 +1045,14 @@ static void on_size_clicked(GtkButton *btn, gpointer data)
 		return;
 	c->cfg->icon_out_size = size_presets[idx];
 	set_active_btn(c->size_btns, 3, idx);
+	if (c->tex_cache)
+		g_hash_table_remove_all(c->tex_cache);
+	ensure_watcher_running(c);
 	if (c->watcher)
 		ms_icon_watcher_update_cfg(c->watcher, c->cfg, c->pal);
-	notify_msg(c, "已更新圆形图标输出尺寸", true);
+	notify_msg(c, ms_tr("已更新圆形图标输出尺寸",
+			    "Updated circular icon output size"), true);
+	ms_shell_ipc_send("reload");
 	if (c->lab_ready)
 		start_lab_icon_async(c, c->lab_src);
 }
@@ -1061,10 +1066,14 @@ static void on_plate_clicked(GtkButton *btn, gpointer data)
 		return;
 	c->cfg->icon_plate = (enum ms_plate_style)idx;
 	set_active_btn(c->plate_btns, 4, idx);
+	if (c->tex_cache)
+		g_hash_table_remove_all(c->tex_cache);
+	ensure_watcher_running(c);
 	if (c->watcher)
 		ms_icon_watcher_update_cfg(c->watcher, c->cfg, c->pal);
-	notify_msg(c, ms_tr("已更新圆形底盘配色策略",
-			    "Updated circular plate color strategy"), true);
+	notify_msg(c, ms_tr("已更新原色模式底盘配色策略",
+			    "Updated color-mode plate strategy"), true);
+	ms_shell_ipc_send("reload");
 	if (c->lab_ready)
 		start_lab_icon_async(c, c->lab_src);
 }
@@ -1188,7 +1197,7 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 	st_lbl[0] = ms_tr("原色圆形", "Color Circle");
 	st_lbl[1] = ms_tr("Material 主题单色", "Material Mono");
 	pl_lbl[0] = ms_tr("智能对比", "Smart");
-	pl_lbl[1] = ms_tr("Material 色", "Material");
+	pl_lbl[1] = ms_tr("主题色盘", "Theme Plate");
 	pl_lbl[2] = ms_tr("纯白", "White");
 	pl_lbl[3] = ms_tr("深灰", "Dark");
 	iv_lbl[0] = ms_tr("15 秒", "15 s");
@@ -1239,8 +1248,8 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 					     c, "val"));
 	gtk_box_append(GTK_BOX(body), t1);
 
-	l2 = gtk_label_new(ms_tr("圆形底盘配色方案（原色模式）",
-				 "Circular Plate Palette (Color Mode)"));
+	l2 = gtk_label_new(ms_tr("非圆图标底盘填充（仅原色模式）",
+				 "Non-Circle Plate Fill (Color Mode)"));
 	gtk_label_set_xalign(GTK_LABEL(l2), 0.0);
 	gtk_widget_set_hexpand(l2, TRUE);
 	gtk_widget_add_css_class(l2, "ms-tile-title");

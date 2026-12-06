@@ -16,7 +16,7 @@
 GAMUT/
 ├── include/          # 全部 47 个项目内部头文件（Makefile 通过 -Iinclude 引入）
 ├── src/              # 全部 48 个 C17 源文件（24 个零 GTK 的 CORE_SRCS 与 24 个 UI_SRCS）
-├── scripts/          # 多发行版一键安装脚本 (install.sh) 与软件中心免密脚本 (setup-pkg-sudo.sh)
+├── scripts/          # 多发行版安装 (install.sh)、仅卸载配置 (uninstall.sh) 与软件中心免密脚本 (setup-pkg-sudo.sh)
 ├── tests/            # 核心单元测试（test_core.c，直接链接 CORE_SRCS，支持 ASan/UBSan）
 ├── protocols/        # Wayland 扩展协议 XML（wlr-gamma-control / wlr-screencopy）
 ├── data/             # 应用 .desktop、SVG 图标、内置 Kitty 配置与默认静态壁纸

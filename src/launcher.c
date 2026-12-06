@@ -10,6 +10,7 @@
  *     触发 ms_trim_heap()，消除冷启动主线程掉帧与内存滞留。
  *   - 兼容中文输入法 preedit 组合态：处于候选态时 Enter/方向键交由输入法。
  */
+#include <gio/gdesktopappinfo.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
@@ -385,10 +386,110 @@ static void dismiss_launcher(struct launcher_state *st)
 	}
 }
 
+static void detach_launch_session(gpointer user_data)
+{
+	(void)user_data;
+	(void)setsid();
+}
+
+/*
+ * launch_app_isolated - 在独立会话 cgroup 中启动桌面应用
+ *
+ * --shell-daemon 常经 systemd-run 托管运行；若直接调用 g_app_info_launch()，
+ * 被拉起的应用（如 VMware、浏览器等）会继承守护进程 cgroup，导致重启壳层时
+ * 被 systemd KillMode=control-group 连带终止。优先委托 Niri 合成器或独立
+ * systemd transient scope 启动，不可用时再回退 g_app_info_launch()。
+ */
+static void launch_app_isolated(GAppInfo *info)
+{
+	const char *dfile;
+	const char *niri_sock;
+	char *gio;
+
+	if (!info)
+		return;
+	if (!G_IS_DESKTOP_APP_INFO(info)) {
+		g_app_info_launch(info, NULL, NULL, NULL);
+		return;
+	}
+	dfile = g_desktop_app_info_get_filename(G_DESKTOP_APP_INFO(info));
+	if (!dfile || dfile[0] == '\0') {
+		g_app_info_launch(info, NULL, NULL, NULL);
+		return;
+	}
+	gio = g_find_program_in_path("gio");
+	if (!gio) {
+		g_app_info_launch(info, NULL, NULL, NULL);
+		return;
+	}
+
+	niri_sock = g_getenv("NIRI_SOCKET");
+	if (niri_sock && niri_sock[0] != '\0') {
+		char *niri = g_find_program_in_path("niri");
+
+		if (niri) {
+			char *argv[9];
+			int status = 0;
+			bool ok;
+
+			argv[0] = niri;
+			argv[1] = (char *)"msg";
+			argv[2] = (char *)"action";
+			argv[3] = (char *)"spawn";
+			argv[4] = (char *)"--";
+			argv[5] = gio;
+			argv[6] = (char *)"launch";
+			argv[7] = (char *)dfile;
+			argv[8] = NULL;
+			ok = g_spawn_sync(NULL, argv, NULL,
+					  G_SPAWN_STDOUT_TO_DEV_NULL |
+					  G_SPAWN_STDERR_TO_DEV_NULL,
+					  NULL, NULL, NULL, NULL,
+					  &status, NULL) && status == 0;
+			g_free(niri);
+			if (ok) {
+				g_free(gio);
+				return;
+			}
+		}
+	}
+
+	{
+		char *sdrun = g_find_program_in_path("systemd-run");
+
+		if (sdrun) {
+			char *argv[9];
+			bool ok;
+
+			argv[0] = sdrun;
+			argv[1] = (char *)"--user";
+			argv[2] = (char *)"--scope";
+			argv[3] = (char *)"--quiet";
+			argv[4] = (char *)"--";
+			argv[5] = gio;
+			argv[6] = (char *)"launch";
+			argv[7] = (char *)dfile;
+			argv[8] = NULL;
+			ok = g_spawn_async(NULL, argv, NULL,
+					   G_SPAWN_STDOUT_TO_DEV_NULL |
+					   G_SPAWN_STDERR_TO_DEV_NULL,
+					   detach_launch_session, NULL,
+					   NULL, NULL);
+			g_free(sdrun);
+			if (ok) {
+				g_free(gio);
+				return;
+			}
+		}
+	}
+
+	g_free(gio);
+	g_app_info_launch(info, NULL, NULL, NULL);
+}
+
 static void launch_and_close(struct launcher_state *st, GAppInfo *info)
 {
-	if (info)
-		g_app_info_launch(info, NULL, NULL, NULL);
+	launch_app_isolated(info);
 	dismiss_launcher(st);
 }
 

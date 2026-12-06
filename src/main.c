@@ -64,6 +64,7 @@ struct cli_opts {
 	bool		do_shell_daemon;
 	bool		do_auto_icons;
 	bool		do_apply_icons;
+	bool		do_restore_icons;
 	bool		do_icon_daemon;
 	bool		do_niri_ws;
 	bool		do_gamma_daemon;
@@ -123,6 +124,7 @@ static void print_usage(void)
 	       "  --out <目标PNG>           指定 --process-icon 输出路径\n"
 	       "  --auto-icons              动态皮肤扫描并全量圆形化核验\n"
 	       "  --apply-icons             生成合规圆形图标并应用到菜单\n"
+	       "  --restore-icons           还原全部已覆写的菜单图标备份\n"
 	       "  --icon-daemon             常驻 30 秒巡检 + 新应用抢占守护\n"
 	       "  --niri-ws-daemon          Niri 工作区自动紧缩守护进程\n"
 	       "  --gamma-daemon            Wayland 护眼色温与色彩 Gamma 守护\n"
@@ -198,6 +200,9 @@ static int parse_args(int argc, char **argv, struct cli_opts *o)
 		} else if (strcmp(a, "--apply-icons") == 0) {
 			o->do_auto_icons = true;
 			o->do_apply_icons = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--restore-icons") == 0) {
+			o->do_restore_icons = true;
 			o->cli_only = true;
 		} else if (strcmp(a, "--icon-daemon") == 0) {
 			o->do_icon_daemon = true;
@@ -542,6 +547,22 @@ static int run_auto_icons(bool apply_desktop, const struct ms_config *cfg,
 	return 0;
 }
 
+static int run_restore_icons(void)
+{
+	struct ms_app_icon_list list;
+	int restored = 0;
+
+	ms_icon_list_init(&list);
+	if (ms_icon_scan_apps(&list) != 0) {
+		fprintf(stderr, "material-shell: 扫描系统应用失败\n");
+		return 1;
+	}
+	ms_icon_batch_restore_all(&list, &restored);
+	printf("restored=%d\n", restored);
+	ms_icon_list_destroy(&list);
+	return 0;
+}
+
 /*
  * run_cli_actions - 分发单二进制多模式守护进程与非交互式 CLI 命令
  *
@@ -593,6 +614,8 @@ static int run_cli_actions(const struct cli_opts *o,
 
 		return ms_wall_rotate_once(&tmp, &npal, true) == 0 ? 0 : 1;
 	}
+	if (o->do_restore_icons)
+		return run_restore_icons();
 	if (o->do_auto_icons)
 		return run_auto_icons(o->do_apply_icons, cfg, pal);
 	if (o->icon_src)

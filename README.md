@@ -109,6 +109,9 @@ cd GAMUT
 
 # 可选：先预览将执行的全部命令（不修改系统）
 ./scripts/install.sh --dry-run
+
+# 仅卸载用户配置并恢复初始桌面外观（不卸载任何已安装的系统依赖包）
+./scripts/uninstall.sh
 ```
 
 > 如仅需单独配置软件与控制中心（`gamut --hub`）的免密包管理权限，可在安装后运行 `./scripts/setup-pkg-sudo.sh`。
@@ -182,6 +185,7 @@ gamut --screenshot-screen       # 全屏截屏并保存/复制
 gamut --screenshot-region       # 框选区域截屏并保存/复制
 gamut --auto-icons              # 扫描并生成 480x480 圆形应用图标
 gamut --apply-icons             # 扫描并将圆形图标写入 ~/.local/share/applications
+gamut --restore-icons           # 还原全部已覆写的菜单图标备份
 ```
 
 ---

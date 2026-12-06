@@ -109,6 +109,9 @@ cd GAMUT
 
 # Optional: preview every command without mutating the system
 ./scripts/install.sh --dry-run
+
+# Uninstall configs only & restore initial desktop state (keeps all installed dependencies)
+./scripts/uninstall.sh
 ```
 
 > To configure passwordless package management for `gamut --hub` separately after installation, run `./scripts/setup-pkg-sudo.sh`.
@@ -182,6 +185,7 @@ gamut --screenshot-screen       # Fullscreen screenshot (save + clipboard)
 gamut --screenshot-region       # Region screenshot (save + clipboard)
 gamut --auto-icons              # Scan and generate 480x480 circular app icons
 gamut --apply-icons             # Scan and apply icons to ~/.local/share/applications
+gamut --restore-icons           # Restore all backed-up desktop menu icons
 ```
 
 ---

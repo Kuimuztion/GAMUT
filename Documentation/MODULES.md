@@ -105,7 +105,8 @@
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `scripts/install.sh` | 多发行版一键安装脚本：自动解析 `/etc/os-release` 识别 8 大发行版系（含 `kitty` 与 Cascadia Code 字体）、部署 Kitty 配置与默认静态壁纸、补全已有 Niri `config.kdl` 自启项、安装并立即重启生效，支持 `--dry-run` / `--setup-sudo` / `--prefix`。 |
+| `scripts/install.sh` | 多发行版一键安装脚本：自动解析 `/etc/os-release` 识别 8 大发行版系（含 `librsvg`、`kitty` 与 Cascadia Code 字体）、部署 Kitty 配置与默认静态壁纸、补全已有 Niri `config.kdl` 自启项、以 `KillMode=process` 托管启动守护避免波及子应用，支持 `--dry-run` / `--setup-sudo` / `--prefix`。 |
+| `scripts/uninstall.sh` | 仅配置卸载脚本：保留全部已装系统依赖包，停止壳层相关服务、无损还原 `.pre-gamut.bak` 与 `.desktop` 图标备份、清理 Waybar/Niri/Mako/Kitty/GTK3&4/默认壁纸与运行状态并刷新会话恢复初始外观，支持 `--dry-run` / `-y` / `--keep-wallpaper` / `--remove-bin`。 |
 | `scripts/setup-pkg-sudo.sh` | 为「软件与控制中心」写入精确白名单范围的 `/etc/sudoers.d/` 免密包管理配置（含 `visudo -c` 校验与一键撤销）。 |
 | `protocols/wlr-gamma-control-unstable-v1.xml` | 护眼色温与色彩饱和度硬件 Gamma LUT 协议定义（由 `wayland-scanner` 生成至 `build/gen/`）。 |
 | `protocols/wlr-screencopy-unstable-v1.xml` | 零外部工具静默截屏协议定义（由 `wayland-scanner` 生成至 `build/gen/`）。 |

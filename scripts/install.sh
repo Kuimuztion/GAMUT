@@ -276,7 +276,7 @@ install_deps_pacman() {
 	local pkgs=(
 		base-devel pkgconf git
 		wayland wayland-protocols
-		gtk4 gtk4-layer-shell gdk-pixbuf2 glib2 libepoxy
+		gtk4 gtk4-layer-shell gdk-pixbuf2 librsvg glib2 libepoxy
 		gstreamer gst-plugins-base gst-plugins-good
 		lz4 json-glib libpng
 		waybar swaybg mako kitty imagemagick wl-clipboard
@@ -295,7 +295,8 @@ install_deps_dnf() {
 	local pkgs=(
 		gcc make pkgconf-pkg-config
 		wayland-devel wayland-protocols-devel
-		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel glib2-devel
+		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel librsvg2
+		glib2-devel
 		libepoxy-devel gstreamer1-devel gstreamer1-plugins-base-devel
 		gstreamer1-plugins-good lz4-devel json-glib-devel libpng-devel
 		waybar swaybg mako kitty ImageMagick wl-clipboard
@@ -326,7 +327,7 @@ install_deps_apt() {
 		build-essential pkg-config
 		wayland-protocols libwayland-dev libwayland-bin
 		libgtk-4-dev libgtk4-layer-shell-dev libgdk-pixbuf-2.0-dev
-		libglib2.0-dev libepoxy-dev
+		librsvg2-common libglib2.0-dev libepoxy-dev
 		libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 		gstreamer1.0-plugins-good liblz4-dev libjson-glib-dev libpng-dev
 		waybar swaybg mako-notifier kitty imagemagick wl-clipboard
@@ -349,7 +350,8 @@ install_deps_emerge() {
 		dev-build/make virtual/pkgconfig
 		dev-libs/wayland dev-libs/wayland-protocols
 		gui-libs/gtk gui-libs/gtk4-layer-shell
-		x11-libs/gdk-pixbuf dev-libs/glib media-libs/libepoxy
+		x11-libs/gdk-pixbuf gnome-base/librsvg dev-libs/glib
+		media-libs/libepoxy
 		media-libs/gstreamer media-libs/gst-plugins-base
 		media-libs/gst-plugins-good app-arch/lz4 dev-libs/json-glib
 		media-libs/libpng
@@ -371,7 +373,8 @@ install_deps_zypper() {
 	local pkgs=(
 		gcc make pkg-config
 		wayland-devel wayland-protocols-devel
-		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf-devel glib2-devel
+		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf-devel
+		gdk-pixbuf-loader-rsvg glib2-devel
 		libepoxy-devel gstreamer-devel gstreamer-plugins-base-devel
 		gstreamer-plugins-good liblz4-devel json-glib-devel
 		libpng16-devel
@@ -391,7 +394,8 @@ install_deps_xbps() {
 	local pkgs=(
 		base-devel pkg-config
 		wayland-devel wayland-protocols
-		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf-devel glib-devel
+		gtk4-devel gtk4-layer-shell-devel gdk-pixbuf-devel librsvg
+		glib-devel
 		libepoxy-devel gstreamer1-devel gst-plugins-base1-devel
 		gst-plugins-good1 lz4-devel json-glib-devel libpng-devel
 		Waybar swaybg mako kitty ImageMagick wl-clipboard
@@ -409,7 +413,7 @@ install_deps_apk() {
 	local pkgs=(
 		build-base pkgconf
 		wayland-dev wayland-protocols
-		gtk4.0-dev gtk4-layer-shell-dev gdk-pixbuf-dev glib-dev
+		gtk4.0-dev gtk4-layer-shell-dev gdk-pixbuf-dev librsvg glib-dev
 		libepoxy-dev gstreamer-dev gst-plugins-base-dev
 		gst-plugins-good lz4-dev json-glib-dev libpng-dev
 		waybar swaybg mako kitty imagemagick wl-clipboard
@@ -425,7 +429,7 @@ install_deps_eopkg() {
 	local pkgs=(
 		system.devel pkg-config
 		wayland-devel wayland-protocols-devel
-		libgtk-4-devel gtk4-layer-shell-devel gdk-pixbuf-devel
+		libgtk-4-devel gtk4-layer-shell-devel gdk-pixbuf-devel librsvg
 		glib2-devel libepoxy-devel gstreamer-1.0-devel
 		gstreamer-1.0-plugins-base-devel gstreamer-1.0-plugins-good
 		lz4-devel json-glib-devel libpng-devel
@@ -639,7 +643,7 @@ apply_shell_now() {
 	log_info "正在平滑重启壳层守护、顶栏与桌面壁纸使整机配置立即生效..."
 	if [[ "${DRY_RUN}" -eq 1 ]]; then
 		printf '  [DRY-RUN] pkill -TERM -x gamut || true\n'
-		printf '  [DRY-RUN] systemd-run --user --collect %s --shell-daemon\n' "${bin}"
+		printf '  [DRY-RUN] systemd-run --user --collect -p KillMode=process %s --shell-daemon\n' "${bin}"
 		printf '  [DRY-RUN] %s --launch-bar\n' "${bin}"
 		printf '  [DRY-RUN] pgrep -u %s -x swaybg || %s --apply-wallpaper\n' "${UID}" "${bin}"
 		printf '  [DRY-RUN] pkill -USR1 -u %s -x kitty || true\n' "${UID}"
@@ -649,7 +653,7 @@ apply_shell_now() {
 	pkill -TERM -u "${UID}" -x gamut >/dev/null 2>&1 || true
 	sleep 0.4
 	if command -v systemd-run >/dev/null 2>&1; then
-		systemd-run --user --collect \
+		systemd-run --user --collect -p KillMode=process \
 			--setenv=WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
 			--setenv=NIRI_SOCKET="${NIRI_SOCKET:-}" \
 			--setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
