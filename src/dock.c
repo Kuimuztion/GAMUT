@@ -13,10 +13,12 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <gdk/wayland/gdkwayland.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -45,6 +47,10 @@
 #define DOCK_DRAG_SCALE		1.05		/* 拖拽浮起时的轻微放大倍率 */
 #define DOCK_AUTOHIDE_LEAVE_MS	320U		/* 移出 Dock 收起延迟(ms) */
 #define DOCK_AUTOHIDE_IDLE_MS	900U		/* 贴底滑出未进入兜底延迟 */
+#define DOCK_SLIDE_IN_SEC	0.24		/* 呼出滑入动画时长(秒) */
+#define DOCK_SLIDE_OUT_SEC	0.19		/* 收起滑出动画时长(秒) */
+#define DOCK_EDGE_GAP		6		/* 浮岛与停靠边缘留白(px) */
+#define DOCK_SLIDE_OVERSHOOT	22		/* 隐藏态越出屏边余量(px) */
 
 /*
  * struct dock_btn_anim - 单个 Dock 图标的帧动画插值状态
@@ -89,6 +95,7 @@ static void dock_guard_unref(struct dock_guard *g)
 struct dock_state {
 	GtkWidget			*win;
 	GtkWidget			*sensor_win;
+	GtkWidget			*sensor_strip;
 	GtkWidget			*root;
 	GtkCssProvider			*css;
 	GtkWidget			*row;
@@ -118,7 +125,7 @@ struct dock_state {
 	guint				suppress_id;
 	guint				reload_id;
 	guint				hide_timer_id;
-	guint				anim_reveal_id;
+	guint				slide_tick_id;
 	guint				anim_tick_id;
 	guint				sig_usr2;
 	guint				sig_term;
@@ -137,6 +144,10 @@ struct dock_state {
 	double				drag_visual_x;
 	double				drag_pop_err;
 	gint64				anim_last_us;
+	gint64				slide_last_us;
+	double				slide_p;
+	double				slide_target;
+	int				slide_last_margin;
 	int				open_popovers;
 	bool				drag_active;
 	bool				drag_moved;
@@ -154,16 +165,129 @@ struct dock_state {
 	bool				summoned;
 	bool				mode_initialized;
 	enum ms_dock_mode		applied_mode;
+	enum ms_dock_pos		applied_pos;
 	struct ms_config		cfg;
 	struct ms_palette		pal;
 };
 
 static void maybe_schedule_autohide(struct dock_state *st);
+static void render_dock_windows(struct dock_state *st, GPtrArray *fresh,
+				bool force);
 
-/* ---------- 0. 支持 GPU 平滑位移动画与顶层悬浮绘制的自定义图标行 ---------- */
+static bool dock_is_vertical(const struct dock_state *st)
+{
+	return st && (st->cfg.dock_pos == MS_DOCK_POS_LEFT ||
+		      st->cfg.dock_pos == MS_DOCK_POS_RIGHT);
+}
+
+/* ---------- 0a. 原生 Layer-Shell 边缘位移动画（零虚影） ---------- */
+
+static double dock_slide_ease(double p, bool opening)
+{
+	if (p <= 0.0)
+		return 0.0;
+	if (p >= 1.0)
+		return 1.0;
+	if (opening)
+		/* Material 3 Emphasized Decelerate：起步利落、落位如丝绒 */
+		return 1.0 - pow(1.0 - p, 3.2);
+	/* 收起时平滑加速滑回屏外 */
+	return pow(p, 2.0);
+}
+
+static GtkLayerShellEdge dock_layer_edge(enum ms_dock_pos pos)
+{
+	if (pos == MS_DOCK_POS_LEFT)
+		return GTK_LAYER_SHELL_EDGE_LEFT;
+	if (pos == MS_DOCK_POS_RIGHT)
+		return GTK_LAYER_SHELL_EDGE_RIGHT;
+	return GTK_LAYER_SHELL_EDGE_BOTTOM;
+}
+
+static int dock_slide_extent(struct dock_state *st)
+{
+	int dim = 0;
+
+	if (st->root) {
+		dim = dock_is_vertical(st) ?
+		      gtk_widget_get_width(st->root) :
+		      gtk_widget_get_height(st->root);
+		if (dim <= 0) {
+			int min_s = 0;
+			int nat_s = 0;
+
+			gtk_widget_measure(
+				st->root,
+				dock_is_vertical(st) ?
+				GTK_ORIENTATION_HORIZONTAL :
+				GTK_ORIENTATION_VERTICAL,
+				-1, &min_s, &nat_s, NULL, NULL);
+			dim = nat_s > min_s ? nat_s : min_s;
+		}
+	}
+	if (dim < st->cfg.dock_height)
+		dim = st->cfg.dock_height;
+	return dim > 0 ? dim : 64;
+}
+
+static void commit_dock_wl_surface(GtkWidget *win)
+{
+	GdkSurface *gs;
+	GdkDisplay *gd;
+	struct wl_surface *wls;
+	struct wl_display *wld;
+
+	if (!win)
+		return;
+	gs = gtk_native_get_surface(GTK_NATIVE(win));
+	if (!gs || !GDK_IS_WAYLAND_SURFACE(gs))
+		return;
+	wls = gdk_wayland_surface_get_wl_surface(gs);
+	if (!wls)
+		return;
+	wl_surface_commit(wls);
+	gd = gdk_surface_get_display(gs);
+	if (!gd || !GDK_IS_WAYLAND_DISPLAY(gd))
+		return;
+	wld = gdk_wayland_display_get_wl_display(gd);
+	if (wld)
+		wl_display_flush(wld);
+}
+
+/*
+ * apply_dock_slide_margin - 驱动整张 Layer-Shell 表面负边距滑入/滑出
+ *
+ * 直接移动 Wayland layer surface 使 Niri 磨砂背景与投影与任务栏本体
+ * 同步位移，彻底消除固定窗口内半透明平移带来的虚影与残影。
+ */
+static void apply_dock_slide_margin(struct dock_state *st, double p,
+				    bool opening)
+{
+	int dim;
+	double e;
+	int m_hide;
+	int m;
+
+	if (!st || !st->win || !gtk_layer_is_supported())
+		return;
+	dim = dock_slide_extent(st);
+	e = dock_slide_ease(p, opening);
+	m_hide = -(dim + DOCK_SLIDE_OVERSHOOT);
+	m = (int)lround((double)m_hide +
+			e * (double)(DOCK_EDGE_GAP - m_hide));
+	if (m == st->slide_last_margin)
+		return;
+	st->slide_last_margin = m;
+	gtk_layer_set_margin(GTK_WINDOW(st->win),
+			     dock_layer_edge(st->cfg.dock_pos), m);
+	commit_dock_wl_surface(st->win);
+}
+
+/* ---------- 0b. 支持 GPU 平滑位移与顶层悬浮绘制的自定义图标行 ---------- */
 
 struct dock_row {
 	GtkWidget	parent_instance;
+	GtkOrientation	orient;
 	int		spacing;
 	GtkWidget	*raised;
 };
@@ -208,7 +332,7 @@ static void dock_row_measure(GtkWidget *w, GtkOrientation ori, int for_size,
 		if (!gtk_widget_should_layout(ch))
 			continue;
 		gtk_widget_measure(ch, ori, -1, &cmin, &cnat, NULL, NULL);
-		if (ori == GTK_ORIENTATION_HORIZONTAL) {
+		if (ori == row->orient) {
 			if (count > 0) {
 				*min_out += row->spacing;
 				*nat_out += row->spacing;
@@ -228,17 +352,17 @@ static void dock_row_measure(GtkWidget *w, GtkOrientation ori, int for_size,
 /*
  * dock_row_size_allocate - 自定义图标行排版与每项平滑位移/缩放变换
  *
- * 将各图标的逻辑槽位 X 记录到 dock_btn_anim.slot_x，再叠加阻尼偏移 dx 与
- * 拖拽缩放 scale 构造 GskTransform，确保拖动或换位时零抖动重排。
+ * 兼容横向（底部）与纵向（左侧/右侧）两种主轴：将各图标主轴槽位记录到
+ * dock_btn_anim.slot_x，叠加阻尼偏移 dx 与拖拽缩放 scale 构造 GskTransform。
  */
 static void dock_row_size_allocate(GtkWidget *w, int width, int height,
 				   int baseline)
 {
 	struct dock_row *row = (struct dock_row *)w;
+	bool vert = row->orient == GTK_ORIENTATION_VERTICAL;
 	GtkWidget *ch;
-	int x = 0;
+	int pos = 0;
 
-	(void)width;
 	(void)baseline;
 	for (ch = gtk_widget_get_first_child(w); ch;
 	     ch = gtk_widget_get_next_sibling(ch)) {
@@ -251,6 +375,8 @@ static void dock_row_size_allocate(GtkWidget *w, int width, int height,
 		struct dock_btn_anim *an;
 		double dx;
 		double sc;
+		float tx;
+		float ty;
 		GskTransform *tr;
 
 		if (!gtk_widget_should_layout(ch))
@@ -259,20 +385,27 @@ static void dock_row_size_allocate(GtkWidget *w, int width, int height,
 				   &min_w, &nat_w, NULL, NULL);
 		gtk_widget_measure(ch, GTK_ORIENTATION_VERTICAL, -1,
 				   &min_h, &nat_h, NULL, NULL);
-		cw = nat_w > 0 ? nat_w : min_w;
-		ch_h = height > 0 ? height : (nat_h > 0 ? nat_h : min_h);
+		if (vert) {
+			cw = width > 0 ? width : (nat_w > 0 ? nat_w : min_w);
+			ch_h = nat_h > 0 ? nat_h : min_h;
+		} else {
+			cw = nat_w > 0 ? nat_w : min_w;
+			ch_h = height > 0 ? height :
+					    (nat_h > 0 ? nat_h : min_h);
+		}
 
 		an = g_object_get_data(G_OBJECT(ch), "dock-anim");
 		if (an) {
-			an->slot_x = (double)x;
-			an->slot_w = (double)cw;
+			an->slot_x = (double)pos;
+			an->slot_w = (double)(vert ? ch_h : cw);
 		}
 		dx = an ? an->dx : 0.0;
 		sc = (an && an->scale > 0.0) ? an->scale : 1.0;
 
+		tx = vert ? 0.0f : (float)((double)pos + dx);
+		ty = vert ? (float)((double)pos + dx) : 0.0f;
 		tr = gsk_transform_translate(
-			NULL, &GRAPHENE_POINT_INIT((float)((double)x + dx),
-						   0.0f));
+			NULL, &GRAPHENE_POINT_INIT(tx, ty));
 		if (fabs(sc - 1.0) > 0.001) {
 			float cx = (float)cw * 0.5f;
 			float cy = (float)ch_h * 0.5f;
@@ -284,7 +417,7 @@ static void dock_row_size_allocate(GtkWidget *w, int width, int height,
 				tr, &GRAPHENE_POINT_INIT(-cx, -cy));
 		}
 		gtk_widget_allocate(ch, cw, ch_h, -1, tr);
-		x += cw + row->spacing;
+		pos += (vert ? ch_h : cw) + row->spacing;
 	}
 }
 
@@ -328,6 +461,7 @@ static void dock_row_init(GTypeInstance *inst, gpointer g_class)
 	struct dock_row *row = (struct dock_row *)inst;
 
 	(void)g_class;
+	row->orient = GTK_ORIENTATION_HORIZONTAL;
 	row->spacing = DOCK_ROW_GAP;
 	row->raised = NULL;
 }
@@ -356,6 +490,16 @@ static GtkWidget *dock_row_new(int spacing)
 
 	row->spacing = spacing;
 	return w;
+}
+
+static void dock_row_set_orientation(GtkWidget *w, GtkOrientation ori)
+{
+	struct dock_row *row = (struct dock_row *)w;
+
+	if (!row || row->orient == ori)
+		return;
+	row->orient = ori;
+	gtk_widget_queue_resize(w);
 }
 
 static void dock_row_set_raised(GtkWidget *w, GtkWidget *child)
@@ -1091,7 +1235,12 @@ static void on_dock_right_press(GtkGestureClick *g, int n_press,
 
 	pop = gtk_popover_new();
 	gtk_widget_set_parent(pop, btn);
-	gtk_popover_set_position(GTK_POPOVER(pop), GTK_POS_TOP);
+	if (st->cfg.dock_pos == MS_DOCK_POS_LEFT)
+		gtk_popover_set_position(GTK_POPOVER(pop), GTK_POS_RIGHT);
+	else if (st->cfg.dock_pos == MS_DOCK_POS_RIGHT)
+		gtk_popover_set_position(GTK_POPOVER(pop), GTK_POS_LEFT);
+	else
+		gtk_popover_set_position(GTK_POPOVER(pop), GTK_POS_TOP);
 	gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
 
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -1370,6 +1519,7 @@ static void on_row_drag_begin(GtkGestureDrag *g, double start_x,
 			      double start_y, gpointer data)
 {
 	struct dock_state *st = data;
+	bool vert = dock_is_vertical(st);
 	GtkWidget *ch;
 	GtkWidget *hit = NULL;
 	size_t n = 0;
@@ -1379,12 +1529,17 @@ static void on_row_drag_begin(GtkGestureDrag *g, double start_x,
 	double last_x = 0.0;
 	double hit_origin_x = 0.0;
 	double hit_w = 0.0;
-	double row_h;
+	double main_pt;
+	double cross_pt;
+	double cross_dim;
 
 	(void)g;
 	if (st->destroyed || st->open_popovers > 0 || !st->row)
 		return;
-	row_h = (double)gtk_widget_get_height(st->row);
+	main_pt = vert ? start_y : start_x;
+	cross_pt = vert ? start_x : start_y;
+	cross_dim = vert ? (double)gtk_widget_get_width(st->row) :
+			   (double)gtk_widget_get_height(st->row);
 	for (ch = gtk_widget_get_first_child(st->row); ch;
 	     ch = gtk_widget_get_next_sibling(ch))
 		++n;
@@ -1403,8 +1558,8 @@ static void on_row_drag_begin(GtkGestureDrag *g, double start_x,
 		mids[idx] = sx + sw * 0.5;
 		last_x = sx;
 		if (!hit && sw > 0.0 &&
-		    start_x >= vx && start_x <= vx + sw &&
-		    start_y >= 0.0 && start_y <= row_h) {
+		    main_pt >= vx && main_pt <= vx + sw &&
+		    cross_pt >= 0.0 && cross_pt <= cross_dim) {
 			hit = ch;
 			hit_slot = (int)idx;
 			hit_origin_x = vx;
@@ -1442,8 +1597,9 @@ static void on_row_drag_update(GtkGestureDrag *g, double ox, double oy,
 
 	if (st->destroyed || !st->drag_btn)
 		return;
-	clamped = ms_dock_clamp_drag_x(st->drag_origin_x + ox,
-				       st->drag_min_x, st->drag_max_x);
+	clamped = ms_dock_clamp_drag_x(
+		st->drag_origin_x + (dock_is_vertical(st) ? oy : ox),
+		st->drag_min_x, st->drag_max_x);
 	if (!st->drag_active) {
 		if (!gtk_drag_check_threshold(st->row, 0, 0,
 					      (int)ox, (int)oy))
@@ -1570,8 +1726,11 @@ static GtkWidget *make_dock_icon(struct dock_state *st,
 static GtkWidget *make_dock_button(struct dock_state *st,
 				   const struct ms_dock_group *grp)
 {
+	bool vert = dock_is_vertical(st);
 	GtkWidget *btn = gtk_button_new();
-	GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+	GtkWidget *inner = gtk_box_new(
+		vert ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL,
+		4);
 	GtkWidget *ov = gtk_overlay_new();
 	GtkWidget *ico = make_dock_icon(st, grp);
 	GtkWidget *dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -1598,13 +1757,24 @@ static GtkWidget *make_dock_button(struct dock_state *st,
 	}
 
 	gtk_widget_add_css_class(dot, "ms-dock-dot");
+	if (vert)
+		gtk_widget_add_css_class(dot, "vertical");
 	if (grp->focused)
 		gtk_widget_add_css_class(dot, "active");
-	gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
+	if (vert)
+		gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
+	else
+		gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
 
-	gtk_box_append(GTK_BOX(vbox), ov);
-	gtk_box_append(GTK_BOX(vbox), dot);
-	gtk_button_set_child(GTK_BUTTON(btn), vbox);
+	/* 左侧 Dock 指示条放左外侧（Ubuntu 风格），右侧放右外侧，底部放下方 */
+	if (st->cfg.dock_pos == MS_DOCK_POS_LEFT) {
+		gtk_box_append(GTK_BOX(inner), dot);
+		gtk_box_append(GTK_BOX(inner), ov);
+	} else {
+		gtk_box_append(GTK_BOX(inner), ov);
+		gtk_box_append(GTK_BOX(inner), dot);
+	}
+	gtk_button_set_child(GTK_BUTTON(btn), inner);
 	gtk_widget_add_css_class(btn, "ms-dock-btn");
 	if (grp->focused)
 		gtk_widget_add_css_class(btn, "active");
@@ -1649,7 +1819,10 @@ static void commit_dock_size_now(struct dock_state *st)
 			}
 		}
 	}
-	gtk_widget_set_size_request(st->root, -1, st->cfg.dock_height);
+	if (dock_is_vertical(st))
+		gtk_widget_set_size_request(st->root, st->cfg.dock_height, -1);
+	else
+		gtk_widget_set_size_request(st->root, -1, st->cfg.dock_height);
 	/* 强制 GTK4 与 gtk4-layer-shell 立即重算尺寸，仅在显示态提交呈现 */
 	gtk_window_set_default_size(GTK_WINDOW(st->win), -1, -1);
 	gtk_widget_queue_resize(st->row);
@@ -1973,31 +2146,109 @@ static void cancel_hide_timer(struct dock_state *st)
 	}
 }
 
-static void cancel_reveal_anim(struct dock_state *st)
+static void cancel_slide_anim(struct dock_state *st)
 {
-	if (st->anim_reveal_id) {
-		g_source_remove(st->anim_reveal_id);
-		st->anim_reveal_id = 0;
+	if (st->slide_tick_id) {
+		g_source_remove(st->slide_tick_id);
+		st->slide_tick_id = 0;
 	}
+	st->slide_last_us = 0;
 }
 
-static void dock_collapse(struct dock_state *st)
+/*
+ * on_dock_slide_timer - 120Hz 单调时钟驱动 Layer-Shell 边缘位移动画
+ *
+ * 相比依赖 wl_surface.frame 的 tick 回调，固定 8ms 定时器在任务栏起止阶段
+ * 位于屏幕外（负边距）时不会被 Wayland 合成器限频挂起，呼出/收回零卡顿。
+ */
+static gboolean on_dock_slide_timer(gpointer data)
+{
+	struct dock_state *st = data;
+	gint64 now_us = g_get_monotonic_time();
+	double dt;
+	bool opening;
+
+	if (st->destroyed || !st->win) {
+		st->slide_tick_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	if (st->slide_last_us == 0 || now_us <= st->slide_last_us)
+		dt = 0.008;
+	else
+		dt = (double)(now_us - st->slide_last_us) / 1000000.0;
+	if (dt > 0.04)
+		dt = 0.04;
+	st->slide_last_us = now_us;
+
+	opening = st->slide_target > 0.5;
+	if (opening) {
+		st->slide_p += dt / DOCK_SLIDE_IN_SEC;
+		if (st->slide_p >= 1.0)
+			st->slide_p = 1.0;
+	} else {
+		st->slide_p -= dt / DOCK_SLIDE_OUT_SEC;
+		if (st->slide_p <= 0.0)
+			st->slide_p = 0.0;
+	}
+	apply_dock_slide_margin(st, st->slide_p, opening);
+
+	if (opening && st->slide_p >= 1.0) {
+		st->slide_tick_id = 0;
+		st->slide_last_us = 0;
+		return G_SOURCE_REMOVE;
+	}
+	if (!opening && st->slide_p <= 0.0) {
+		st->slide_tick_id = 0;
+		st->slide_last_us = 0;
+		gtk_widget_set_visible(st->win, FALSE);
+		if (st->sensor_win) {
+			bool show_s = st->applied_mode == MS_DOCK_AUTOHIDE;
+
+			gtk_widget_set_visible(st->sensor_win, show_s);
+		}
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+static void ensure_slide_tick(struct dock_state *st)
+{
+	if (st->destroyed || !st->win || st->slide_tick_id)
+		return;
+	st->slide_last_us = g_get_monotonic_time();
+	st->slide_tick_id = g_timeout_add(8, on_dock_slide_timer, st);
+}
+
+static void dock_collapse_ex(struct dock_state *st, bool animate)
 {
 	if (st->destroyed || !st->win)
 		return;
 	cancel_hide_timer(st);
-	cancel_reveal_anim(st);
 	st->dock_visible = false;
 	st->summoned = false;
 	st->pointer_inside = false;
-	if (st->root)
-		gtk_widget_remove_css_class(st->root, "ms-dock-entering");
-	gtk_widget_set_visible(st->win, FALSE);
-	if (st->sensor_win) {
-		bool show_sensor = st->applied_mode == MS_DOCK_AUTOHIDE;
+	st->slide_target = 0.0;
+	if (!animate || !gtk_layer_is_supported() ||
+	    !gtk_widget_get_visible(st->win)) {
+		cancel_slide_anim(st);
+		st->slide_p = 0.0;
+		st->slide_last_margin = INT_MIN;
+		apply_dock_slide_margin(st, 0.0, false);
+		gtk_widget_set_visible(st->win, FALSE);
+		if (st->sensor_win) {
+			bool show_s = st->applied_mode == MS_DOCK_AUTOHIDE;
 
-		gtk_widget_set_visible(st->sensor_win, show_sensor);
+			gtk_widget_set_visible(st->sensor_win, show_s);
+		}
+		return;
 	}
+	apply_dock_slide_margin(st, st->slide_p, false);
+	ensure_slide_tick(st);
+}
+
+static void dock_collapse(struct dock_state *st)
+{
+	dock_collapse_ex(st, true);
 }
 
 static gboolean on_autohide_timeout(gpointer data)
@@ -2035,22 +2286,13 @@ static void maybe_schedule_autohide(struct dock_state *st)
 	schedule_autohide_collapse(st, DOCK_AUTOHIDE_LEAVE_MS);
 }
 
-static gboolean on_dock_reveal_anim(gpointer data)
-{
-	struct dock_state *st = data;
-
-	st->anim_reveal_id = 0;
-	if (!st->destroyed && st->root)
-		gtk_widget_remove_css_class(st->root, "ms-dock-entering");
-	return G_SOURCE_REMOVE;
-}
-
 static void dock_reveal(struct dock_state *st, bool by_hotkey)
 {
+	bool was_vis;
+
 	if (st->destroyed || !st->win)
 		return;
 	cancel_hide_timer(st);
-	cancel_reveal_anim(st);
 	if (st->sensor_win)
 		gtk_widget_set_visible(st->sensor_win, FALSE);
 	if (gtk_layer_is_supported() && st->applied_mode != MS_DOCK_ALWAYS) {
@@ -2058,15 +2300,21 @@ static void dock_reveal(struct dock_state *st, bool by_hotkey)
 				    GTK_LAYER_SHELL_LAYER_OVERLAY);
 		gtk_layer_set_exclusive_zone(GTK_WINDOW(st->win), 0);
 	}
+	was_vis = gtk_widget_get_visible(st->win);
 	st->dock_visible = true;
 	st->summoned = by_hotkey;
-	if (st->root) {
-		gtk_widget_add_css_class(st->root, "ms-dock-entering");
-		st->anim_reveal_id = g_timeout_add(16, on_dock_reveal_anim, st);
+	st->slide_target = 1.0;
+	if (!was_vis) {
+		st->slide_p = 0.0;
+		st->slide_last_margin = INT_MIN;
+		apply_dock_slide_margin(st, 0.0, true);
+		gtk_widget_set_visible(st->win, TRUE);
+		commit_dock_size_now(st);
+	} else {
+		apply_dock_slide_margin(st, st->slide_p, true);
 	}
-	gtk_widget_set_visible(st->win, TRUE);
-	commit_dock_size_now(st);
-	/* 贴底滑出后若指针迅速移开未进入任务栏，兜底自动收起 */
+	ensure_slide_tick(st);
+	/* 贴边滑出后若指针迅速移开未进入任务栏，兜底自动收起 */
 	if (st->applied_mode == MS_DOCK_AUTOHIDE && !by_hotkey)
 		schedule_autohide_collapse(st, DOCK_AUTOHIDE_IDLE_MS);
 }
@@ -2112,6 +2360,9 @@ static void on_dock_root_enter(GtkEventControllerMotion *ctrl,
 	(void)y;
 	st->pointer_inside = true;
 	cancel_hide_timer(st);
+	/* 收起滑出中途鼠标移回任务栏：丝滑原位折返展开，绝不瞬断 */
+	if (!st->dock_visible && st->applied_mode == MS_DOCK_AUTOHIDE)
+		dock_reveal(st, false);
 }
 
 static void on_dock_root_leave(GtkEventControllerMotion *ctrl, gpointer data)
@@ -2121,6 +2372,58 @@ static void on_dock_root_leave(GtkEventControllerMotion *ctrl, gpointer data)
 	(void)ctrl;
 	st->pointer_inside = false;
 	maybe_schedule_autohide(st);
+}
+
+static void update_sensor_geometry(struct dock_state *st)
+{
+	GtkWindow *sw;
+	bool was_vis;
+	int top_clear;
+
+	if (!st->sensor_win || !st->sensor_strip || !gtk_layer_is_supported())
+		return;
+	sw = GTK_WINDOW(st->sensor_win);
+	was_vis = gtk_widget_get_visible(st->sensor_win);
+	if (was_vis)
+		gtk_widget_set_visible(st->sensor_win, FALSE);
+
+	gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_TOP, FALSE);
+	gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
+	gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_LEFT, FALSE);
+	gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_RIGHT, FALSE);
+	gtk_layer_set_margin(sw, GTK_LAYER_SHELL_EDGE_TOP, 0);
+	gtk_layer_set_margin(sw, GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
+	gtk_layer_set_margin(sw, GTK_LAYER_SHELL_EDGE_LEFT, 0);
+	gtk_layer_set_margin(sw, GTK_LAYER_SHELL_EDGE_RIGHT, 0);
+
+	top_clear = st->cfg.bar_height + st->cfg.margin_top + 4;
+	if (st->cfg.dock_pos == MS_DOCK_POS_LEFT) {
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
+		gtk_layer_set_margin(sw, GTK_LAYER_SHELL_EDGE_TOP, top_clear);
+		gtk_widget_set_size_request(st->sensor_strip, 3, -1);
+		gtk_widget_set_hexpand(st->sensor_strip, FALSE);
+		gtk_widget_set_vexpand(st->sensor_strip, TRUE);
+	} else if (st->cfg.dock_pos == MS_DOCK_POS_RIGHT) {
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
+		gtk_layer_set_margin(sw, GTK_LAYER_SHELL_EDGE_TOP, top_clear);
+		gtk_widget_set_size_request(st->sensor_strip, 3, -1);
+		gtk_widget_set_hexpand(st->sensor_strip, FALSE);
+		gtk_widget_set_vexpand(st->sensor_strip, TRUE);
+	} else {
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+		gtk_layer_set_anchor(sw, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+		gtk_widget_set_size_request(st->sensor_strip, -1, 3);
+		gtk_widget_set_hexpand(st->sensor_strip, TRUE);
+		gtk_widget_set_vexpand(st->sensor_strip, FALSE);
+	}
+	gtk_window_set_default_size(sw, -1, -1);
+	if (was_vis)
+		gtk_widget_set_visible(st->sensor_win, TRUE);
 }
 
 static void ensure_sensor_window(struct dock_state *st)
@@ -2140,17 +2443,12 @@ static void ensure_sensor_window(struct dock_state *st)
 	gtk_layer_init_for_window(GTK_WINDOW(sw));
 	gtk_layer_set_layer(GTK_WINDOW(sw), GTK_LAYER_SHELL_LAYER_OVERLAY);
 	gtk_layer_set_namespace(GTK_WINDOW(sw), "material-shell-dock-sensor");
-	gtk_layer_set_anchor(GTK_WINDOW(sw), GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-	gtk_layer_set_anchor(GTK_WINDOW(sw), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
-	gtk_layer_set_anchor(GTK_WINDOW(sw), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
 	gtk_layer_set_exclusive_zone(GTK_WINDOW(sw), 0);
 	gtk_layer_set_keyboard_mode(GTK_WINDOW(sw),
 				    GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
 
 	strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_widget_add_css_class(strip, "ms-dock-sensor-strip");
-	gtk_widget_set_size_request(strip, -1, 3);
-	gtk_widget_set_hexpand(strip, TRUE);
 	motion = gtk_event_controller_motion_new();
 	g_signal_connect(motion, "enter", G_CALLBACK(on_sensor_enter), st);
 	gtk_widget_add_controller(strip, motion);
@@ -2158,6 +2456,54 @@ static void ensure_sensor_window(struct dock_state *st)
 	gtk_window_set_child(GTK_WINDOW(sw), strip);
 	gtk_widget_set_visible(sw, FALSE);
 	st->sensor_win = sw;
+	st->sensor_strip = strip;
+	update_sensor_geometry(st);
+}
+
+static void apply_dock_edge(struct dock_state *st)
+{
+	bool vert = dock_is_vertical(st);
+	GtkOrientation ori = vert ? GTK_ORIENTATION_VERTICAL :
+				    GTK_ORIENTATION_HORIZONTAL;
+
+	if (st->root) {
+		gtk_orientable_set_orientation(GTK_ORIENTABLE(st->root), ori);
+		gtk_widget_remove_css_class(st->root, "ms-dock-left");
+		gtk_widget_remove_css_class(st->root, "ms-dock-right");
+		if (st->cfg.dock_pos == MS_DOCK_POS_LEFT)
+			gtk_widget_add_css_class(st->root, "ms-dock-left");
+		else if (st->cfg.dock_pos == MS_DOCK_POS_RIGHT)
+			gtk_widget_add_css_class(st->root, "ms-dock-right");
+	}
+	if (st->row)
+		dock_row_set_orientation(st->row, ori);
+	if (st->empty_lbl)
+		gtk_label_set_text(GTK_LABEL(st->empty_lbl),
+				   vert ? "空" : "当前无运行窗口");
+	if (st->win && gtk_layer_is_supported()) {
+		GtkWindow *w = GTK_WINDOW(st->win);
+
+		gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_TOP, FALSE);
+		gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
+		gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_LEFT, FALSE);
+		gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_RIGHT, FALSE);
+		gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_TOP, 0);
+		gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
+		gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_LEFT, 0);
+		gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_RIGHT, 0);
+		if (st->cfg.dock_pos == MS_DOCK_POS_LEFT) {
+			gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_LEFT,
+					     TRUE);
+		} else if (st->cfg.dock_pos == MS_DOCK_POS_RIGHT) {
+			gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_RIGHT,
+					     TRUE);
+		} else {
+			gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_BOTTOM,
+					     TRUE);
+		}
+	}
+	st->slide_last_margin = INT_MIN;
+	apply_dock_slide_margin(st, st->slide_p, st->slide_target > 0.5);
 }
 
 static void sync_winkey_monitor(struct dock_state *st, bool want)
@@ -2171,25 +2517,43 @@ static void sync_winkey_monitor(struct dock_state *st, bool want)
 }
 
 /*
- * apply_dock_mode - 切换任务栏三态（常驻 / 自动收起 / 永远隐藏）
+ * apply_dock_mode - 切换任务栏三态与三向停靠（底部 / 左侧 / 右侧）
  *
- * - 常驻模式：置于 TOP 层并启用 auto_exclusive_zone 预留底部工作区空间；
- * - 自动收起：置于 OVERLAY 层且 exclusive_zone=0，启用 3px 底边感应窗；
- * - 永远隐藏：隐藏感应窗，仅响应单按 Win 键或 IPC dock:toggle 呼出。
+ * - 常驻模式：置于 TOP 层并启用 auto_exclusive_zone 预留停靠边工作区空间；
+ * - 自动收起：置于 OVERLAY 层且 exclusive_zone=0，启用对应边 3px 感应条；
+ * - 永远隐藏：隐藏感应窗，仅响应单按 Win 键或 IPC dock:toggle 呼出；
+ * - 切换停靠边时先隐藏再重建 layer-surface 锚点与按钮排布，彻底避免残留尺寸。
  */
 static void apply_dock_mode(struct dock_state *st, bool force)
 {
 	enum ms_dock_mode mode = st->cfg.dock_mode;
+	enum ms_dock_pos pos = st->cfg.dock_pos;
+	bool pos_changed;
+	bool mode_changed;
 
 	if (st->destroyed || !st->win)
 		return;
-	if (st->mode_initialized && !force && mode == st->applied_mode)
+	mode_changed = !st->mode_initialized || mode != st->applied_mode;
+	pos_changed = !st->mode_initialized || pos != st->applied_pos;
+	if (!force && !mode_changed && !pos_changed)
 		return;
+
+	if (pos_changed && gtk_widget_get_visible(st->win)) {
+		st->dock_visible = false;
+		gtk_widget_set_visible(st->win, FALSE);
+	}
 
 	st->mode_initialized = true;
 	st->applied_mode = mode;
+	st->applied_pos = pos;
 	cancel_hide_timer(st);
-	cancel_reveal_anim(st);
+	cancel_slide_anim(st);
+
+	apply_dock_edge(st);
+	if (st->sensor_win)
+		update_sensor_geometry(st);
+	if (pos_changed && st->windows)
+		render_dock_windows(st, st->windows, true);
 
 	if (mode == MS_DOCK_ALWAYS) {
 		sync_winkey_monitor(st, false);
@@ -2198,18 +2562,17 @@ static void apply_dock_mode(struct dock_state *st, bool force)
 		if (gtk_layer_is_supported()) {
 			gtk_layer_set_layer(GTK_WINDOW(st->win),
 					    GTK_LAYER_SHELL_LAYER_TOP);
-			gtk_layer_set_margin(GTK_WINDOW(st->win),
-					     GTK_LAYER_SHELL_EDGE_BOTTOM, 6);
 			gtk_layer_auto_exclusive_zone_enable(
 				GTK_WINDOW(st->win));
 		}
-		if (st->root)
-			gtk_widget_remove_css_class(st->root,
-						    "ms-dock-entering");
+		st->slide_p = 1.0;
+		st->slide_target = 1.0;
+		st->slide_last_margin = INT_MIN;
+		apply_dock_slide_margin(st, 1.0, true);
 		st->dock_visible = true;
 		st->summoned = false;
 		gtk_widget_set_visible(st->win, TRUE);
-		gtk_window_present(GTK_WINDOW(st->win));
+		commit_dock_size_now(st);
 		return;
 	}
 
@@ -2217,17 +2580,17 @@ static void apply_dock_mode(struct dock_state *st, bool force)
 	if (gtk_layer_is_supported()) {
 		gtk_layer_set_layer(GTK_WINDOW(st->win),
 				    GTK_LAYER_SHELL_LAYER_OVERLAY);
-		gtk_layer_set_margin(GTK_WINDOW(st->win),
-				     GTK_LAYER_SHELL_EDGE_BOTTOM, 6);
 		gtk_layer_set_exclusive_zone(GTK_WINDOW(st->win), 0);
 	}
-	if (mode == MS_DOCK_AUTOHIDE)
+	if (mode == MS_DOCK_AUTOHIDE) {
 		ensure_sensor_window(st);
-	else if (st->sensor_win)
+		update_sensor_geometry(st);
+	} else if (st->sensor_win) {
 		gtk_widget_set_visible(st->sensor_win, FALSE);
+	}
 
 	sync_winkey_monitor(st, true);
-	dock_collapse(st);
+	dock_collapse_ex(st, false);
 }
 
 static gboolean apply_dock_reload(gpointer data)
@@ -2319,12 +2682,13 @@ static void on_dock_destroy(GtkWidget *w, gpointer data)
 		st->reload_id = 0;
 	}
 	cancel_hide_timer(st);
-	cancel_reveal_anim(st);
+	cancel_slide_anim(st);
 	sync_winkey_monitor(st, false);
 	if (st->sensor_win) {
 		GtkWidget *sw = st->sensor_win;
 
 		st->sensor_win = NULL;
+		st->sensor_strip = NULL;
 		gtk_window_destroy(GTK_WINDOW(sw));
 	}
 	if (st->anim_tick_id && st->row) {
@@ -2431,10 +2795,6 @@ static void init_dock_window(GtkApplication *app, struct dock_state *st)
 				    GTK_LAYER_SHELL_LAYER_TOP);
 		gtk_layer_set_namespace(GTK_WINDOW(st->win),
 					"material-shell-dock");
-		gtk_layer_set_anchor(GTK_WINDOW(st->win),
-				     GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-		gtk_layer_set_margin(GTK_WINDOW(st->win),
-				     GTK_LAYER_SHELL_EDGE_BOTTOM, 6);
 		gtk_layer_auto_exclusive_zone_enable(GTK_WINDOW(st->win));
 	}
 
@@ -2461,6 +2821,9 @@ static void init_dock_window(GtkApplication *app, struct dock_state *st)
 
 	gtk_box_append(GTK_BOX(root), st->row);
 	gtk_box_append(GTK_BOX(root), st->empty_lbl);
+	st->slide_p = 1.0;
+	st->slide_target = 1.0;
+	st->slide_last_margin = INT_MIN;
 	gtk_window_set_child(GTK_WINDOW(st->win), root);
 
 	start_icon_map_async(st);

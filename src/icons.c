@@ -13,6 +13,7 @@
  *   3. 桌面应用全量索引：动态解析当前图标主题继承链与全部 .desktop，支持用户级
  *      覆盖应用与无损还原。
  */
+#include <cairo.h>
 #include <errno.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
@@ -27,12 +28,14 @@
 #include <unistd.h>
 
 #include "icons.h"
+#include "thumbs.h"
 
 #define AN_SIZE		128	/* 形态分析统一归一化正方形分辨率 */
 #define AN_PIXELS	(AN_SIZE * AN_SIZE)
 #define AN_RAYS		72	/* 径向轮廓采样角度数（每 5° 一条射线） */
 #define EDGE_COLOR_DIST	44.0	/* 方形外板洪泛分割 RGB 容差 */
-#define MS_STAMP_VER	"ms3"	/* 成品 PNG 内嵌指纹协议版本 */
+#define MS_STAMP_VER	"ms4"	/* 成品 PNG 内嵌指纹协议版本 */
+#define MAT_N		256	/* Material 单色提取工作画布边长 */
 
 void ms_icon_list_init(struct ms_app_icon_list *list)
 {
@@ -95,6 +98,12 @@ const char *ms_icon_check_label(enum ms_icon_check_state state)
 	}
 }
 
+const char *ms_icon_style_label(enum ms_icon_style style)
+{
+	return style == MS_ICON_STYLE_MATERIAL ?
+	       "Material 主题单色" : "原色圆形";
+}
+
 /* ---------- 1. 图标像素解码与紧凑边界归一化 ---------- */
 
 /* 兼容 ImageMagick 7 (magick) 与 Debian/Ubuntu ImageMagick 6 (convert) */
@@ -107,13 +116,16 @@ static char *find_magick_bin(void)
 	return bin;
 }
 
-static GdkPixbuf *load_rgba_pixbuf(const char *path)
+static GdkPixbuf *load_rgba_pixbuf_sized(const char *path, int max_dim)
 {
 	GdkPixbuf *pb;
 	GdkPixbuf *rgba;
 
-	/* 优先直接调用 GdkPixbuf（主流发行版原生支持 SVG/PNG/WebP 且极快） */
-	pb = gdk_pixbuf_new_from_file_at_scale(path, 256, 256, TRUE, NULL);
+	/* 优先纯 C libpng 直解 PNG（零沙盒进程/零 memfd），其余回退 Pixbuf */
+	pb = ms_png_load_scaled(path, max_dim, max_dim, true);
+	if (!pb)
+		pb = gdk_pixbuf_new_from_file_at_scale(path, max_dim, max_dim,
+						       TRUE, NULL);
 	if (!pb) {
 		char tmpl[] = "/tmp/ms-svg-XXXXXX.png";
 		int fd = g_mkstemp(tmpl);
@@ -135,7 +147,7 @@ static GdkPixbuf *load_rgba_pixbuf(const char *path)
 		argv[2] = (char *)"thread";
 		argv[3] = (char *)"1";
 		argv[4] = (char *)"-density";
-		argv[5] = (char *)"192";
+		argv[5] = (char *)"256";
 		argv[6] = (char *)"-background";
 		argv[7] = (char *)"none";
 		argv[8] = (char *)path;
@@ -144,7 +156,7 @@ static GdkPixbuf *load_rgba_pixbuf(const char *path)
 		g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
 			     NULL, NULL, NULL, NULL, &status, NULL);
 		g_free(magick);
-		pb = gdk_pixbuf_new_from_file_at_scale(tmpl, 256, 256,
+		pb = gdk_pixbuf_new_from_file_at_scale(tmpl, max_dim, max_dim,
 						       TRUE, NULL);
 		unlink(tmpl);
 	}
@@ -157,8 +169,13 @@ static GdkPixbuf *load_rgba_pixbuf(const char *path)
 	return rgba;
 }
 
-static bool find_opaque_bbox(const GdkPixbuf *pb, int *x0, int *y0,
-			     int *x1, int *y1)
+static GdkPixbuf *load_rgba_pixbuf(const char *path)
+{
+	return load_rgba_pixbuf_sized(path, 256);
+}
+
+static bool find_opaque_bbox_thr(const GdkPixbuf *pb, uint8_t alpha_thr,
+				 int *bx0, int *by0, int *bx1, int *by1)
 {
 	int w = gdk_pixbuf_get_width(pb);
 	int h = gdk_pixbuf_get_height(pb);
@@ -167,27 +184,33 @@ static bool find_opaque_bbox(const GdkPixbuf *pb, int *x0, int *y0,
 	int x;
 	int y;
 
-	*x0 = w;
-	*y0 = h;
-	*x1 = -1;
-	*y1 = -1;
+	*bx0 = w;
+	*by0 = h;
+	*bx1 = -1;
+	*by1 = -1;
 	for (y = 0; y < h; ++y) {
 		const guchar *row = px + y * st;
 
 		for (x = 0; x < w; ++x) {
-			if (row[x * 4 + 3] <= 16)
+			if (row[x * 4 + 3] <= alpha_thr)
 				continue;
-			if (x < *x0)
-				*x0 = x;
-			if (y < *y0)
-				*y0 = y;
-			if (x > *x1)
-				*x1 = x;
-			if (y > *y1)
-				*y1 = y;
+			if (x < *bx0)
+				*bx0 = x;
+			if (y < *by0)
+				*by0 = y;
+			if (x > *bx1)
+				*bx1 = x;
+			if (y > *by1)
+				*by1 = y;
 		}
 	}
-	return *x1 >= *x0 && *y1 >= *y0;
+	return *bx1 >= *bx0 && *by1 >= *by0;
+}
+
+static bool find_opaque_bbox(const GdkPixbuf *pb, int *x0, int *y0,
+			     int *x1, int *y1)
+{
+	return find_opaque_bbox_thr(pb, 16, x0, y0, x1, y1);
 }
 
 struct norm_box {
@@ -849,6 +872,38 @@ struct ms_rgb ms_icon_pick_plate(const struct ms_icon_analysis *info,
 	}
 }
 
+void ms_icon_pick_monochrome_colors(const struct ms_palette *pal,
+				    struct ms_rgb *plate_out,
+				    struct ms_rgb *ink_out)
+{
+	struct ms_rgb plate = { 210, 232, 224 };
+	struct ms_rgb ink = { 18, 56, 46 };
+
+	if (pal) {
+		plate = pal->primary_container;
+		if (pal->dark) {
+			/* 深色模式：深容器圆盘 + 柔和明亮的壁纸主色前景 */
+			unsigned int pr = pal->primary.r;
+			unsigned int pg = pal->primary.g;
+			unsigned int pb = pal->primary.b;
+			unsigned int or_ = pal->on_primary_container.r;
+			unsigned int og = pal->on_primary_container.g;
+			unsigned int ob = pal->on_primary_container.b;
+
+			ink.r = (uint8_t)((pr * 55U + or_ * 45U + 50U) / 100U);
+			ink.g = (uint8_t)((pg * 55U + og * 45U + 50U) / 100U);
+			ink.b = (uint8_t)((pb * 55U + ob * 45U + 50U) / 100U);
+		} else {
+			/* 浅色模式：明快浅容器圆盘 + 深色高对比前景 */
+			ink = pal->on_primary_container;
+		}
+	}
+	if (plate_out)
+		*plate_out = plate;
+	if (ink_out)
+		*ink_out = ink;
+}
+
 /* ---------- 3. 整合 maff 4x SSAA 渲染引擎（默认 480x480） ---------- */
 
 static int run_magick(char **argv)
@@ -962,11 +1017,13 @@ static uint64_t fnv1a_str(const char *s)
 /*
  * compute_icon_stamp - 计算源图标指纹与完整渲染指纹，写入 PNG tEXt 防串图
  *
- * src_tag  格式: "ms3:<src_hash>:"   仅绑定源路径、mtime/size 与目标尺寸；
- * full_tag 格式: "ms3:<src_hash>:<full_hash>" 额外绑定处理模式与底盘颜色。
+ * src_tag  格式: "ms4:<src_hash>:"   仅绑定源路径、mtime/size 与目标尺寸；
+ * full_tag 格式: "ms4:<src_hash>:<full_hash>" 额外绑定风格、模式与双色。
  */
 static bool compute_icon_stamp(const char *src_path, enum ms_icon_mode mode,
-			       struct ms_rgb plate, int target_size,
+			       enum ms_icon_style style,
+			       struct ms_rgb plate, struct ms_rgb ink,
+			       int target_size,
 			       char *src_tag, size_t src_cap,
 			       char *full_tag, size_t full_cap)
 {
@@ -996,13 +1053,22 @@ static bool compute_icon_stamp(const char *src_path, enum ms_icon_mode mode,
 			 MS_STAMP_VER, h_src);
 
 	if (full_tag && full_cap > 0) {
-		use_plate = mode != MS_ICON_MODE_SCALE_ONLY &&
-			    mode != MS_ICON_MODE_CROP_CIRCLE;
-		snprintf(buf, sizeof(buf), "%016" PRIx64 "|%d|%u,%u,%u",
-			 h_src, (int)mode,
-			 use_plate ? plate.r : 0U,
-			 use_plate ? plate.g : 0U,
-			 use_plate ? plate.b : 0U);
+		if (style == MS_ICON_STYLE_MATERIAL) {
+			snprintf(buf, sizeof(buf),
+				 "%016" PRIx64 "|%d|0|%u,%u,%u|%u,%u,%u",
+				 h_src, (int)style,
+				 plate.r, plate.g, plate.b,
+				 ink.r, ink.g, ink.b);
+		} else {
+			use_plate = mode != MS_ICON_MODE_SCALE_ONLY &&
+				    mode != MS_ICON_MODE_CROP_CIRCLE;
+			snprintf(buf, sizeof(buf),
+				 "%016" PRIx64 "|%d|%d|%u,%u,%u",
+				 h_src, (int)style, (int)mode,
+				 use_plate ? plate.r : 0U,
+				 use_plate ? plate.g : 0U,
+				 use_plate ? plate.b : 0U);
+		}
 		h_full = fnv1a_str(buf);
 		snprintf(full_tag, full_cap, "%s:%016" PRIx64 ":%016" PRIx64,
 			 MS_STAMP_VER, h_src, h_full);
@@ -1249,16 +1315,928 @@ out_free_magick:
 	return ret;
 }
 
+/* ---------- 3b. 纯 C Material You 动态取色单色圆形图标引擎 ---------- */
+
+struct mono_ring_info {
+	double	ring_ratio;
+	double	rim_unif;
+	double	bg_r;
+	double	bg_g;
+	double	bg_b;
+	double	gx_r;
+	double	gx_g;
+	double	gx_b;
+	double	gy_r;
+	double	gy_g;
+	double	gy_b;
+	bool	use_grad;
+};
+
+static double clamp01_d(double v)
+{
+	if (v < 0.0)
+		return 0.0;
+	return v > 1.0 ? 1.0 : v;
+}
+
+static double smoothstep_d(double e0, double e1, double x)
+{
+	double t = clamp01_d((x - e0) / (e1 - e0));
+
+	return t * t * (3.0 - 2.0 * t);
+}
+
+static double redmean_dist(double r1, double g1, double b1,
+			   double r2, double g2, double b2)
+{
+	double rmean = 0.5 * (r1 + r2);
+	double dr = r1 - r2;
+	double dg = g1 - g2;
+	double db = b1 - b2;
+
+	return sqrt((2.0 + rmean / 256.0) * dr * dr + 4.0 * dg * dg +
+		    (2.0 + (255.0 - rmean) / 256.0) * db * db);
+}
+
+/* 可分离二值腐蚀：要求邻域 [-rad, rad] 内全部像素大于 thr 才置 1.0 */
+static void erode_mask_sq(const float *src, float *tmp, float *dst,
+			  int n, float thr, int rad)
+{
+	int x;
+	int y;
+	int k;
+
+	for (y = 0; y < n; ++y) {
+		const float *srow = src + y * n;
+		float *trow = tmp + y * n;
+
+		for (x = 0; x < n; ++x) {
+			float ok = 1.0f;
+
+			for (k = -rad; k <= rad; ++k) {
+				int xx = x + k;
+
+				if (xx < 0 || xx >= n || srow[xx] <= thr) {
+					ok = 0.0f;
+					break;
+				}
+			}
+			trow[x] = ok;
+		}
+	}
+	for (y = 0; y < n; ++y) {
+		float *drow = dst + y * n;
+
+		for (x = 0; x < n; ++x) {
+			float ok = 1.0f;
+
+			for (k = -rad; k <= rad; ++k) {
+				int yy = y + k;
+
+				if (yy < 0 || yy >= n ||
+				    tmp[yy * n + x] < 0.5f) {
+					ok = 0.0f;
+					break;
+				}
+			}
+			drow[x] = ok;
+		}
+	}
+}
+
+/* 可分离最大值膨胀：用于在单色前景内部刻出清晰边界缝隙 */
+static void dilate_max_sq(const float *src, float *tmp, float *dst,
+			  int n, int rad)
+{
+	int x;
+	int y;
+	int k;
+
+	for (y = 0; y < n; ++y) {
+		const float *srow = src + y * n;
+		float *trow = tmp + y * n;
+
+		for (x = 0; x < n; ++x) {
+			float mx = 0.0f;
+			int lo = x - rad < 0 ? 0 : x - rad;
+			int hi = x + rad >= n ? n - 1 : x + rad;
+
+			for (k = lo; k <= hi; ++k) {
+				if (srow[k] > mx)
+					mx = srow[k];
+			}
+			trow[x] = mx;
+		}
+	}
+	for (y = 0; y < n; ++y) {
+		float *drow = dst + y * n;
+		int lo = y - rad < 0 ? 0 : y - rad;
+		int hi = y + rad >= n ? n - 1 : y + rad;
+
+		for (x = 0; x < n; ++x) {
+			float mx = 0.0f;
+
+			for (k = lo; k <= hi; ++k) {
+				float v = tmp[k * n + x];
+
+				if (v > mx)
+					mx = v;
+			}
+			drow[x] = mx;
+		}
+	}
+}
+
+/* 三通道 RGB Sobel 梯度幅值，检测不同色块之间的锐利内部边界 */
+static void compute_color_sobel(const guchar *px, int stride, int n,
+				float *out)
+{
+	int x;
+	int y;
+	int c;
+
+	memset(out, 0, (size_t)n * (size_t)n * sizeof(*out));
+	for (y = 1; y < n - 1; ++y) {
+		const guchar *r0 = px + (y - 1) * stride;
+		const guchar *r1 = px + y * stride;
+		const guchar *r2 = px + (y + 1) * stride;
+		float *orow = out + y * n;
+
+		for (x = 1; x < n - 1; ++x) {
+			double acc = 0.0;
+			int xm = (x - 1) * 4;
+			int xc = x * 4;
+			int xp = (x + 1) * 4;
+
+			for (c = 0; c < 3; ++c) {
+				double gx = -(double)r0[xm + c] +
+					    (double)r0[xp + c] -
+					    2.0 * (double)r1[xm + c] +
+					    2.0 * (double)r1[xp + c] -
+					    (double)r2[xm + c] +
+					    (double)r2[xp + c];
+				double gy = -(double)r0[xm + c] -
+					    2.0 * (double)r0[xc + c] -
+					    (double)r0[xp + c] +
+					    (double)r2[xm + c] +
+					    2.0 * (double)r2[xc + c] +
+					    (double)r2[xp + c];
+
+				acc += gx * gx + gy * gy;
+			}
+			orow[x] = (float)(sqrt(acc) * 0.25);
+		}
+	}
+}
+
+/* 紧凑裁剪原图不透明包围盒并等比居中到 MAT_N x MAT_N 画布 */
+static GdkPixbuf *normalize_mono_canvas(GdkPixbuf *pb)
+{
+	int bx0;
+	int by0;
+	int bx1;
+	int by1;
+	int bw;
+	int bh;
+	int side;
+	int dw;
+	int dh;
+	GdkPixbuf *sub;
+	GdkPixbuf *scaled;
+	GdkPixbuf *sq;
+
+	if (!find_opaque_bbox_thr(pb, 32, &bx0, &by0, &bx1, &by1) &&
+	    !find_opaque_bbox_thr(pb, 8, &bx0, &by0, &bx1, &by1))
+		return NULL;
+	bw = bx1 - bx0 + 1;
+	bh = by1 - by0 + 1;
+	side = bw > bh ? bw : bh;
+
+	sub = gdk_pixbuf_new_subpixbuf(pb, bx0, by0, bw, bh);
+	dw = (int)lround((double)bw * MAT_N / (double)side);
+	dh = (int)lround((double)bh * MAT_N / (double)side);
+	if (dw < 1)
+		dw = 1;
+	if (dh < 1)
+		dh = 1;
+	scaled = gdk_pixbuf_scale_simple(sub, dw, dh, GDK_INTERP_BILINEAR);
+	g_object_unref(sub);
+	if (!scaled)
+		return NULL;
+
+	sq = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, MAT_N, MAT_N);
+	if (!sq) {
+		g_object_unref(scaled);
+		return NULL;
+	}
+	gdk_pixbuf_fill(sq, 0x00000000);
+	gdk_pixbuf_copy_area(scaled, 0, 0, dw, dh, sq,
+			     (MAT_N - dw) / 2, (MAT_N - dh) / 2);
+	g_object_unref(scaled);
+	return sq;
+}
+
+/* 统计外环带 (r in [0.84, 0.95]) 的不透明占比、主底色与线性渐变底盘拟合 */
+static void analyze_outer_ring(const guchar *px, int stride,
+			       struct mono_ring_info *ri)
+{
+	uint32_t *hist;
+	double half = (MAT_N - 1) * 0.5;
+	int ring_tot = 0;
+	int ring_op = 0;
+	int best_bin = 0;
+	uint32_t best_cnt = 0;
+	double sr = 0.0;
+	double sg = 0.0;
+	double sb = 0.0;
+	double all_r = 0.0;
+	double all_g = 0.0;
+	double all_b = 0.0;
+	double sxx = 0.0;
+	double syy = 0.0;
+	double sx_r = 0.0;
+	double sx_g = 0.0;
+	double sx_b = 0.0;
+	double sy_r = 0.0;
+	double sy_g = 0.0;
+	double sy_b = 0.0;
+	int bg_cnt = 0;
+	int match_cnt = 0;
+	int grad_cnt = 0;
+	int x;
+	int y;
+	int i;
+
+	memset(ri, 0, sizeof(*ri));
+	ri->bg_r = 255.0;
+	ri->bg_g = 255.0;
+	ri->bg_b = 255.0;
+	hist = g_new0(uint32_t, 4096);
+
+	for (y = 0; y < MAT_N; ++y) {
+		const guchar *row = px + y * stride;
+
+		for (x = 0; x < MAT_N; ++x) {
+			double dx = (x - half) / half;
+			double dy = (y - half) / half;
+			double r = sqrt(dx * dx + dy * dy);
+			const guchar *p = row + x * 4;
+
+			if (r < 0.84 || r > 0.95)
+				continue;
+			++ring_tot;
+			if (p[3] <= 178)
+				continue;
+			++ring_op;
+			all_r += p[0];
+			all_g += p[1];
+			all_b += p[2];
+			sxx += dx * dx;
+			syy += dy * dy;
+			sx_r += p[0] * dx;
+			sx_g += p[1] * dx;
+			sx_b += p[2] * dx;
+			sy_r += p[0] * dy;
+			sy_g += p[1] * dy;
+			sy_b += p[2] * dy;
+			{
+				int bi = ((int)(p[0] >> 4) << 8) |
+					 ((int)(p[1] >> 4) << 4) |
+					 (int)(p[2] >> 4);
+
+				hist[bi]++;
+			}
+		}
+	}
+
+	ri->ring_ratio = ring_tot > 0 ?
+			 (double)ring_op / (double)ring_tot : 0.0;
+	for (i = 0; i < 4096; ++i) {
+		if (hist[i] > best_cnt) {
+			best_cnt = hist[i];
+			best_bin = i;
+		}
+	}
+	g_free(hist);
+	if (ring_op == 0 || best_cnt == 0)
+		return;
+
+	for (y = 0; y < MAT_N; ++y) {
+		const guchar *row = px + y * stride;
+
+		for (x = 0; x < MAT_N; ++x) {
+			double dx = (x - half) / half;
+			double dy = (y - half) / half;
+			double r = sqrt(dx * dx + dy * dy);
+			const guchar *p = row + x * 4;
+			int bi;
+
+			if (r < 0.84 || r > 0.95 || p[3] <= 178)
+				continue;
+			bi = ((int)(p[0] >> 4) << 8) |
+			     ((int)(p[1] >> 4) << 4) |
+			     (int)(p[2] >> 4);
+			if (bi == best_bin) {
+				sr += p[0];
+				sg += p[1];
+				sb += p[2];
+				++bg_cnt;
+			}
+		}
+	}
+	if (bg_cnt > 0) {
+		ri->bg_r = sr / bg_cnt;
+		ri->bg_g = sg / bg_cnt;
+		ri->bg_b = sb / bg_cnt;
+	}
+
+	/* 拟合平滑渐变圆盘平面 (如 Telegram 蓝渐变底盘) 并与纯色模式择优 */
+	{
+		double mr = all_r / ring_op;
+		double mg = all_g / ring_op;
+		double mb = all_b / ring_op;
+		double gxr = sxx > 1e-6 ? sx_r / sxx : 0.0;
+		double gxg = sxx > 1e-6 ? sx_g / sxx : 0.0;
+		double gxb = sxx > 1e-6 ? sx_b / sxx : 0.0;
+		double gyr = syy > 1e-6 ? sy_r / syy : 0.0;
+		double gyg = syy > 1e-6 ? sy_g / syy : 0.0;
+		double gyb = syy > 1e-6 ? sy_b / syy : 0.0;
+		double const_u;
+		double grad_u;
+
+		for (y = 0; y < MAT_N; ++y) {
+			const guchar *row = px + y * stride;
+
+			for (x = 0; x < MAT_N; ++x) {
+				double dx = (x - half) / half;
+				double dy = (y - half) / half;
+				double r = sqrt(dx * dx + dy * dy);
+				const guchar *p = row + x * 4;
+				double pr;
+				double pg;
+				double pb_;
+
+				if (r < 0.84 || r > 0.95 || p[3] <= 178)
+					continue;
+				if (redmean_dist(p[0], p[1], p[2],
+						 ri->bg_r, ri->bg_g,
+						 ri->bg_b) <= 36.0)
+					++match_cnt;
+				pr = mr + gxr * dx + gyr * dy;
+				pg = mg + gxg * dx + gyg * dy;
+				pb_ = mb + gxb * dx + gyb * dy;
+				if (redmean_dist(p[0], p[1], p[2],
+						 pr, pg, pb_) <= 28.0)
+					++grad_cnt;
+			}
+		}
+		const_u = (double)match_cnt / (double)ring_op;
+		grad_u = (double)grad_cnt / (double)ring_op;
+		if (grad_u >= 0.82 && grad_u > const_u + 0.04) {
+			ri->use_grad = true;
+			ri->bg_r = mr;
+			ri->bg_g = mg;
+			ri->bg_b = mb;
+			ri->gx_r = gxr;
+			ri->gx_g = gxg;
+			ri->gx_b = gxb;
+			ri->gy_r = gyr;
+			ri->gy_g = gyg;
+			ri->gy_b = gyb;
+			ri->rim_unif = grad_u;
+		} else {
+			ri->rim_unif = const_u;
+		}
+	}
+}
+
+static void pixel_luma_sat(const guchar *p, double *luma_out, double *sat_out)
+{
+	uint8_t mx = p[0] > p[1] ? p[0] : p[1];
+	uint8_t mn = p[0] < p[1] ? p[0] : p[1];
+
+	if (p[2] > mx)
+		mx = p[2];
+	if (p[2] < mn)
+		mn = p[2];
+	*luma_out = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255.0;
+	*sat_out = mx > 0 ? (double)(mx - mn) / (double)mx : 0.0;
+}
+
+/*
+ * extract_mono_mask - 三分支像素级前景提取（裸标 / 单色底盘 / 全幅多色徽章）
+ *
+ * 自动判别并剥离各类真实应用图标底盘（纯白、黑底 X、藏青 Steam、粉底 B站、
+ * 渐变/暖色盘 Firefox 及 Chrome 多色全幅徽章），同时在色块交界处用腐蚀后
+ * Sobel 刻出细腻缝隙，返回推荐前景占圆盘直径比 (glyph_frac)。
+ */
+static double extract_mono_mask(const GdkPixbuf *sq, float *fg)
+{
+	int stride = gdk_pixbuf_get_rowstride(sq);
+	const guchar *px = gdk_pixbuf_get_pixels(sq);
+	struct mono_ring_info ri;
+	float *sobel = g_new(float, MAT_N * MAT_N);
+	float *eroded = g_new(float, MAT_N * MAT_N);
+	float *seam = g_new(float, MAT_N * MAT_N);
+	float *tmp = g_new(float, MAT_N * MAT_N);
+	double half = (MAT_N - 1) * 0.5;
+	double glyph_frac = 0.62;
+	int x;
+	int y;
+	int i;
+
+	analyze_outer_ring(px, stride, &ri);
+	compute_color_sobel(px, stride, MAT_N, sobel);
+
+	if (ri.ring_ratio < 0.72) {
+		/* 分支 A：裸透明图形 Logo（如矢量徽标与无底盘图标） */
+		int lhist[256];
+		int op_cnt = 0;
+		int wh_cnt = 0;
+		int acc = 0;
+		double med_luma = 0.5;
+		double wh_frac;
+
+		memset(lhist, 0, sizeof(lhist));
+		for (y = 0; y < MAT_N; ++y) {
+			const guchar *row = px + y * stride;
+
+			for (x = 0; x < MAT_N; ++x) {
+				const guchar *p = row + x * 4;
+
+				fg[y * MAT_N + x] = (float)p[3] / 255.0f;
+				if (p[3] > 128) {
+					double lm;
+					double sat;
+					int bin;
+
+					pixel_luma_sat(p, &lm, &sat);
+					bin = (int)(lm * 255.0 + 0.5);
+					if (bin > 255)
+						bin = 255;
+					lhist[bin]++;
+					++op_cnt;
+					if (lm > 0.88 && sat < 0.18)
+						++wh_cnt;
+				}
+			}
+		}
+		for (i = 0; i < 256 && op_cnt > 0; ++i) {
+			acc += lhist[i];
+			if (acc * 2 >= op_cnt) {
+				med_luma = (double)i / 255.0;
+				break;
+			}
+		}
+		wh_frac = op_cnt > 0 ? (double)wh_cnt / (double)op_cnt : 0.0;
+		if (med_luma < 0.72 && wh_frac > 0.03 && wh_frac < 0.50) {
+			for (y = 0; y < MAT_N; ++y) {
+				const guchar *row = px + y * stride;
+
+				for (x = 0; x < MAT_N; ++x) {
+					double lm;
+					double sat;
+					double wm;
+
+					pixel_luma_sat(row + x * 4, &lm, &sat);
+					wm = smoothstep_d(0.80, 0.92, lm) *
+					     (1.0 - smoothstep_d(0.14, 0.28,
+								 sat));
+					fg[y * MAT_N + x] *= (float)(1.0 - wm);
+				}
+			}
+		}
+		erode_mask_sq(fg, tmp, eroded, MAT_N, 0.78f, 3);
+		for (i = 0; i < MAT_N * MAT_N; ++i)
+			seam[i] = (float)(smoothstep_d(38.0, 72.0, sobel[i]) *
+					  eroded[i]);
+		dilate_max_sq(seam, tmp, eroded, MAT_N, 1);
+		for (i = 0; i < MAT_N * MAT_N; ++i)
+			fg[i] *= (1.0f - eroded[i] * 0.92f);
+		glyph_frac = 0.60;
+	} else if (ri.rim_unif >= 0.55) {
+		/* 分支 B：纯色或平滑渐变底盘图标（白/黑/藏青/粉/蓝渐变盘） */
+		double sum_fg = 0.0;
+
+		for (y = 0; y < MAT_N; ++y) {
+			const guchar *row = px + y * stride;
+
+			for (x = 0; x < MAT_N; ++x) {
+				const guchar *p = row + x * 4;
+				double dx = (x - half) / half;
+				double dy = (y - half) / half;
+				double r = sqrt(dx * dx + dy * dy);
+				double br = ri.use_grad ?
+					    ri.bg_r + ri.gx_r * dx +
+					    ri.gy_r * dy : ri.bg_r;
+				double bg = ri.use_grad ?
+					    ri.bg_g + ri.gx_g * dx +
+					    ri.gy_g * dy : ri.bg_g;
+				double bb = ri.use_grad ?
+					    ri.bg_b + ri.gx_b * dx +
+					    ri.gy_b * dy : ri.bg_b;
+				double d = redmean_dist(p[0], p[1], p[2],
+							br, bg, bb);
+				double clip = 1.0 - smoothstep_d(0.96, 1.00, r);
+				double v = smoothstep_d(22.0, 56.0, d) *
+					   ((double)p[3] / 255.0) * clip;
+
+				fg[y * MAT_N + x] = (float)v;
+				sum_fg += v;
+			}
+		}
+		if (sum_fg < 24.0) {
+			for (y = 0; y < MAT_N; ++y) {
+				const guchar *row = px + y * stride;
+
+				for (x = 0; x < MAT_N; ++x) {
+					const guchar *p = row + x * 4;
+					double dx = (x - half) / half;
+					double dy = (y - half) / half;
+					double r = sqrt(dx * dx + dy * dy);
+					double br = ri.use_grad ?
+						    ri.bg_r + ri.gx_r * dx +
+						    ri.gy_r * dy : ri.bg_r;
+					double bg = ri.use_grad ?
+						    ri.bg_g + ri.gx_g * dx +
+						    ri.gy_g * dy : ri.bg_g;
+					double bb = ri.use_grad ?
+						    ri.bg_b + ri.gx_b * dx +
+						    ri.gy_b * dy : ri.bg_b;
+					double d = redmean_dist(p[0], p[1],
+								p[2], br,
+								bg, bb);
+					double clip = 1.0 - smoothstep_d(
+						0.96, 1.00, r);
+
+					fg[y * MAT_N + x] = (float)(
+						smoothstep_d(8.0, 26.0, d) *
+						((double)p[3] / 255.0) * clip);
+				}
+			}
+		}
+		erode_mask_sq(fg, tmp, eroded, MAT_N, 0.78f, 3);
+		for (i = 0; i < MAT_N * MAT_N; ++i)
+			seam[i] = (float)(smoothstep_d(36.0, 68.0, sobel[i]) *
+					  eroded[i]);
+		dilate_max_sq(seam, tmp, eroded, MAT_N, 1);
+		for (i = 0; i < MAT_N * MAT_N; ++i)
+			fg[i] *= (1.0f - eroded[i] * 0.90f);
+		glyph_frac = 0.62;
+	} else {
+		/* 分支 C：满幅多色徽章图标（如 Chrome / Edge 色块圆环） */
+		for (y = 0; y < MAT_N; ++y) {
+			const guchar *row = px + y * stride;
+
+			for (x = 0; x < MAT_N; ++x) {
+				const guchar *p = row + x * 4;
+				double dx = (x - half) / half;
+				double dy = (y - half) / half;
+				double r = sqrt(dx * dx + dy * dy);
+				double lm;
+				double sat;
+				double wm;
+				double clip = 1.0 - smoothstep_d(0.96, 1.00, r);
+
+				pixel_luma_sat(p, &lm, &sat);
+				wm = smoothstep_d(0.84, 0.95, lm) *
+				     (1.0 - smoothstep_d(0.12, 0.26, sat));
+				fg[y * MAT_N + x] = (float)(
+					((double)p[3] / 255.0) *
+					(1.0 - wm) * clip);
+			}
+		}
+		erode_mask_sq(fg, tmp, eroded, MAT_N, 0.80f, 2);
+		for (i = 0; i < MAT_N * MAT_N; ++i)
+			seam[i] = (float)(smoothstep_d(32.0, 62.0, sobel[i]) *
+					  eroded[i]);
+		dilate_max_sq(seam, tmp, eroded, MAT_N, 2);
+		for (i = 0; i < MAT_N * MAT_N; ++i)
+			fg[i] *= (1.0f - eroded[i] * 0.95f);
+		glyph_frac = 0.60;
+	}
+
+	g_free(tmp);
+	g_free(seam);
+	g_free(eroded);
+	g_free(sobel);
+	return glyph_frac;
+}
+
+/* 将预乘 Cairo ARGB32 画布精准反预乘转换为标准非预乘 RGBA GdkPixbuf */
+static GdkPixbuf *cairo_surface_to_rgba_pixbuf(cairo_surface_t *surf)
+{
+	int w = cairo_image_surface_get_width(surf);
+	int h = cairo_image_surface_get_height(surf);
+	int s_stride = cairo_image_surface_get_stride(surf);
+	const unsigned char *src;
+	GdkPixbuf *pb;
+	int d_stride;
+	guchar *dst;
+	int x;
+	int y;
+
+	cairo_surface_flush(surf);
+	src = cairo_image_surface_get_data(surf);
+	pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, w, h);
+	if (!pb)
+		return NULL;
+	d_stride = gdk_pixbuf_get_rowstride(pb);
+	dst = gdk_pixbuf_get_pixels(pb);
+
+	for (y = 0; y < h; ++y) {
+		const uint32_t *srow = (const uint32_t *)(const void *)
+				       (src + y * s_stride);
+		guchar *drow = dst + y * d_stride;
+
+		for (x = 0; x < w; ++x) {
+			uint32_t px = srow[x];
+			uint32_t a = px >> 24;
+			uint32_t r = (px >> 16) & 0xFFU;
+			uint32_t g = (px >> 8) & 0xFFU;
+			uint32_t b = px & 0xFFU;
+
+			if (a == 0) {
+				drow[x * 4 + 0] = 0;
+				drow[x * 4 + 1] = 0;
+				drow[x * 4 + 2] = 0;
+				drow[x * 4 + 3] = 0;
+			} else if (a == 255) {
+				drow[x * 4 + 0] = (guchar)r;
+				drow[x * 4 + 1] = (guchar)g;
+				drow[x * 4 + 2] = (guchar)b;
+				drow[x * 4 + 3] = 255;
+			} else {
+				uint32_t ur = (r * 255U + a / 2U) / a;
+				uint32_t ug = (g * 255U + a / 2U) / a;
+				uint32_t ub = (b * 255U + a / 2U) / a;
+
+				drow[x * 4 + 0] = (guchar)(ur > 255U ?
+							   255U : ur);
+				drow[x * 4 + 1] = (guchar)(ug > 255U ?
+							   255U : ug);
+				drow[x * 4 + 2] = (guchar)(ub > 255U ?
+							   255U : ub);
+				drow[x * 4 + 3] = (guchar)a;
+			}
+		}
+	}
+	return pb;
+}
+
+/* 构建紧裁缩放后的 Cairo A8 前景单色蒙版（GDK_INTERP_HYPER 抗锯齿） */
+static cairo_surface_t *build_glyph_a8_mask(const float *fg, int target_glyph)
+{
+	int gx0 = MAT_N;
+	int gy0 = MAT_N;
+	int gx1 = -1;
+	int gy1 = -1;
+	int gw;
+	int gh;
+	int side;
+	int dw;
+	int dh;
+	GdkPixbuf *crop;
+	GdkPixbuf *scaled;
+	cairo_surface_t *mask;
+	guchar *cpx;
+	const guchar *spx;
+	unsigned char *mdata;
+	int cst;
+	int sst;
+	int mst;
+	int x;
+	int y;
+
+	for (y = 0; y < MAT_N; ++y) {
+		for (x = 0; x < MAT_N; ++x) {
+			if (fg[y * MAT_N + x] <= 0.15f)
+				continue;
+			if (x < gx0)
+				gx0 = x;
+			if (y < gy0)
+				gy0 = y;
+			if (x > gx1)
+				gx1 = x;
+			if (y > gy1)
+				gy1 = y;
+		}
+	}
+	if (gx1 < gx0 || gy1 < gy0)
+		return NULL;
+	gx0 = gx0 > 2 ? gx0 - 2 : 0;
+	gy0 = gy0 > 2 ? gy0 - 2 : 0;
+	gx1 = gx1 + 2 < MAT_N ? gx1 + 2 : MAT_N - 1;
+	gy1 = gy1 + 2 < MAT_N ? gy1 + 2 : MAT_N - 1;
+	gw = gx1 - gx0 + 1;
+	gh = gy1 - gy0 + 1;
+
+	crop = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, gw, gh);
+	if (!crop)
+		return NULL;
+	cst = gdk_pixbuf_get_rowstride(crop);
+	cpx = gdk_pixbuf_get_pixels(crop);
+	for (y = 0; y < gh; ++y) {
+		guchar *drow = cpx + y * cst;
+		const float *frow = fg + (gy0 + y) * MAT_N + gx0;
+
+		for (x = 0; x < gw; ++x) {
+			int a = (int)lround(clamp01_d(frow[x]) * 255.0);
+
+			drow[x * 4 + 0] = 255;
+			drow[x * 4 + 1] = 255;
+			drow[x * 4 + 2] = 255;
+			drow[x * 4 + 3] = (guchar)a;
+		}
+	}
+
+	side = gw > gh ? gw : gh;
+	dw = (int)lround((double)gw * target_glyph / (double)side);
+	dh = (int)lround((double)gh * target_glyph / (double)side);
+	if (dw < 1)
+		dw = 1;
+	if (dh < 1)
+		dh = 1;
+	scaled = gdk_pixbuf_scale_simple(crop, dw, dh, GDK_INTERP_HYPER);
+	g_object_unref(crop);
+	if (!scaled)
+		return NULL;
+
+	mask = cairo_image_surface_create(CAIRO_FORMAT_A8, dw, dh);
+	if (cairo_surface_status(mask) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(mask);
+		g_object_unref(scaled);
+		return NULL;
+	}
+	sst = gdk_pixbuf_get_rowstride(scaled);
+	spx = gdk_pixbuf_get_pixels(scaled);
+	mst = cairo_image_surface_get_stride(mask);
+	mdata = cairo_image_surface_get_data(mask);
+	for (y = 0; y < dh; ++y) {
+		const guchar *srow = spx + y * sst;
+		unsigned char *mrow = mdata + y * mst;
+
+		for (x = 0; x < dw; ++x)
+			mrow[x] = srow[x * 4 + 3];
+	}
+	cairo_surface_mark_dirty(mask);
+	g_object_unref(scaled);
+	return mask;
+}
+
+/*
+ * render_material_monochrome_circle - 纯 C 渲染 Material 主题单色圆形 PNG
+ *
+ * 与 4x SSAA 彩色圆标严格对齐 444.84/480 直径比，以 Cairo 抗锯齿绘制圆形容器
+ * 底盘并居中叠印单色前景，写入 PNG tEXt::comment 指纹后原子 g_rename 落盘。
+ */
+static int render_material_monochrome_circle(const char *src_path,
+					     const char *dst_path,
+					     struct ms_rgb plate_rgb,
+					     struct ms_rgb ink_rgb,
+					     int target_size,
+					     const char *stamp)
+{
+	char *dir;
+	char tmp_out[MS_PATH_MAX + 48];
+	GdkPixbuf *raw = NULL;
+	GdkPixbuf *sq = NULL;
+	GdkPixbuf *out_pb = NULL;
+	float *fg = NULL;
+	cairo_surface_t *mask = NULL;
+	cairo_surface_t *surf = NULL;
+	cairo_t *cr = NULL;
+	double glyph_frac;
+	double cx;
+	double cy;
+	double rad;
+	int target_glyph;
+	gboolean saved;
+	int ret = 0;
+
+	if (!src_path || !dst_path)
+		return -EINVAL;
+	if (!g_file_test(src_path, G_FILE_TEST_IS_REGULAR))
+		return -ENOENT;
+	if (target_size <= 0)
+		target_size = MS_ICON_DEFAULT_SIZE;
+
+	dir = g_path_get_dirname(dst_path);
+	if (g_mkdir_with_parents(dir, 0755) != 0) {
+		g_free(dir);
+		return -EIO;
+	}
+	g_free(dir);
+
+	raw = load_rgba_pixbuf_sized(src_path, 384);
+	if (!raw)
+		return -ENOENT;
+	sq = normalize_mono_canvas(raw);
+	g_object_unref(raw);
+	if (!sq)
+		return -EIO;
+
+	fg = g_new0(float, MAT_N * MAT_N);
+	glyph_frac = extract_mono_mask(sq, fg);
+	g_object_unref(sq);
+
+	cx = target_size * 0.5;
+	cy = target_size * 0.5;
+	rad = target_size * (444.84 / 480.0) * 0.5;
+	target_glyph = (int)lround(rad * 2.0 * glyph_frac);
+	if (target_glyph < 8)
+		target_glyph = 8;
+	mask = build_glyph_a8_mask(fg, target_glyph);
+	g_free(fg);
+
+	surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+					  target_size, target_size);
+	if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+		ret = -ENOMEM;
+		/* 创建 Cairo 画布失败，清理蒙版与画布 */
+		goto out_cleanup;
+	}
+	cr = cairo_create(surf);
+	cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
+	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+	cairo_paint(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+	/* 绘制与原色圆标严丝合缝的 444.84/480 圆形 Material 容器底盘 */
+	cairo_set_source_rgb(cr, plate_rgb.r / 255.0,
+			     plate_rgb.g / 255.0, plate_rgb.b / 255.0);
+	cairo_arc(cr, cx, cy, rad, 0.0, 2.0 * G_PI);
+	cairo_fill(cr);
+
+	if (mask) {
+		int mw = cairo_image_surface_get_width(mask);
+		int mh = cairo_image_surface_get_height(mask);
+		double ox = (target_size - mw) * 0.5;
+		double oy = (target_size - mh) * 0.5;
+
+		cairo_save(cr);
+		cairo_arc(cr, cx, cy, rad, 0.0, 2.0 * G_PI);
+		cairo_clip(cr);
+		cairo_set_source_rgb(cr, ink_rgb.r / 255.0,
+				     ink_rgb.g / 255.0, ink_rgb.b / 255.0);
+		cairo_mask_surface(cr, mask, ox, oy);
+		cairo_restore(cr);
+	}
+
+	out_pb = cairo_surface_to_rgba_pixbuf(surf);
+	if (!out_pb) {
+		ret = -ENOMEM;
+		/* 像素反预乘拷贝失败 */
+		goto out_cleanup;
+	}
+
+	snprintf(tmp_out, sizeof(tmp_out), "%s.%d.%p.tmp.png",
+		 dst_path, (int)getpid(), (void *)g_thread_self());
+	saved = ms_png_save_pixbuf(out_pb, tmp_out, stamp);
+	if (!saved || g_rename(tmp_out, dst_path) != 0) {
+		unlink(tmp_out);
+		ret = -EIO;
+	}
+
+out_cleanup:
+	/* 按逆序释放 GdkPixbuf、Cairo 上下文及图像画布 */
+	if (out_pb)
+		g_object_unref(out_pb);
+	if (cr)
+		cairo_destroy(cr);
+	if (surf)
+		cairo_surface_destroy(surf);
+	if (mask)
+		cairo_surface_destroy(mask);
+	return ret;
+}
+
+int ms_icon_process_styled(const char *src_path, const char *dst_path,
+			   enum ms_icon_mode mode, enum ms_icon_style style,
+			   struct ms_rgb plate_rgb, struct ms_rgb ink_rgb,
+			   int target_size)
+{
+	char full_tag[96] = "";
+
+	compute_icon_stamp(src_path, mode, style, plate_rgb, ink_rgb,
+			   target_size, NULL, 0, full_tag, sizeof(full_tag));
+	if (style == MS_ICON_STYLE_MATERIAL)
+		return render_material_monochrome_circle(
+			src_path, dst_path, plate_rgb, ink_rgb,
+			target_size, full_tag);
+	return icon_process_stamped(src_path, dst_path, mode, plate_rgb,
+				    target_size, full_tag);
+}
+
 int ms_icon_process(const char *src_path, const char *dst_path,
 		    enum ms_icon_mode mode, struct ms_rgb plate_rgb,
 		    int target_size)
 {
-	char full_tag[96] = "";
+	struct ms_rgb zero = { 0, 0, 0 };
 
-	compute_icon_stamp(src_path, mode, plate_rgb, target_size,
-			   NULL, 0, full_tag, sizeof(full_tag));
-	return icon_process_stamped(src_path, dst_path, mode, plate_rgb,
-				    target_size, full_tag);
+	return ms_icon_process_styled(src_path, dst_path, mode,
+				      MS_ICON_STYLE_COLOR, plate_rgb, zero,
+				      target_size);
 }
 
 /* ---------- 4. 动态图标皮肤查询、XDG 目录索引与防死循环核验 ---------- */
@@ -2138,7 +3116,8 @@ bool ms_icon_verify_compliant(const char *path, int target_size,
 		return false;
 	if (target_size <= 0)
 		target_size = MS_ICON_DEFAULT_SIZE;
-	if (!gdk_pixbuf_get_file_info(path, &w, &h))
+	if (!ms_png_probe_size(path, &w, &h) &&
+	    !gdk_pixbuf_get_file_info(path, &w, &h))
 		return false;
 	if (w != target_size || h != target_size)
 		return false;
@@ -2162,8 +3141,8 @@ bool ms_icon_is_cached(const struct ms_app_icon_entry *entry, int target_size)
 	if (target_size <= 0)
 		target_size = MS_ICON_DEFAULT_SIZE;
 	if (!compute_icon_stamp(entry->icon_path, MS_ICON_MODE_SCALE_ONLY,
-				zero, target_size, want_src, sizeof(want_src),
-				NULL, 0))
+				MS_ICON_STYLE_COLOR, zero, zero, target_size,
+				want_src, sizeof(want_src), NULL, 0))
 		return false;
 	if (!read_png_ms_stamp(entry->out_path, got_stamp, sizeof(got_stamp)))
 		return false;
@@ -2176,13 +3155,16 @@ static void mirror_compliant_file(const char *src, const char *dst)
 {
 	struct stat ss;
 	struct stat ds;
+	char stamp[128];
 	char *data = NULL;
 	gsize len = 0;
 
 	if (strcmp(src, dst) == 0)
 		return;
+	/* 若目标图带我方单色/重绘指纹，切回原色模式时强制还原原图 */
 	if (stat(src, &ss) == 0 && stat(dst, &ds) == 0 &&
-	    ss.st_size == ds.st_size && ss.st_mtime <= ds.st_mtime)
+	    ss.st_size == ds.st_size && ss.st_mtime <= ds.st_mtime &&
+	    !read_png_ms_stamp(dst, stamp, sizeof(stamp)))
 		return;
 	if (g_file_get_contents(src, &data, &len, NULL)) {
 		g_file_set_contents(dst, data, (gssize)len, NULL);
@@ -2194,10 +3176,11 @@ static void mirror_compliant_file(const char *src, const char *dst)
  * ms_icon_auto_process_entry - 按三段合规流水线自动跳过、复用或重绘单应用图标
  *
  * 避免后台守护重复空转与死循环的关键设计：
- *   - 源图标本身已是目标尺寸标准圆时直接镜像放行；
- *   - 输出 PNG 的 tEXt 强指纹（路径+mtime+尺寸+模式+底盘色）精确匹配即复用；
- *   - 若初次转换结果未通过圆形合规终检，自动降级至 PLATE_LOGO 重绘并保留原
- *     指纹，防止下轮定时扫描再次误判触发无限重绘。
+ *   - 始终优先从原始未改写图标 (orig_icon_path) 采样，确保切换壁纸配色或在
+ *     「原色圆形 <-> Material 单色」间切换时绝不会对已单色化成品二次劣化；
+ *   - 原色圆形模式下源图标已是标准圆+目标尺寸时直接镜像放行；
+ *   - 输出 PNG 的 tEXt 强指纹（路径+mtime+尺寸+风格+底盘/前景色）匹配即复用；
+ *   - 原色模式初次转换未通过终检时自动降级 PLATE_LOGO 重绘并保留原指纹。
  */
 int ms_icon_auto_process_entry(struct ms_app_icon_entry *entry,
 			       const struct ms_config *cfg,
@@ -2205,31 +3188,37 @@ int ms_icon_auto_process_entry(struct ms_app_icon_entry *entry,
 			       bool force)
 {
 	struct ms_rgb plate;
+	struct ms_rgb ink = { 0, 0, 0 };
 	char want_full[96] = "";
 	char got_stamp[128] = "";
 	const char *src;
+	bool is_self_out;
+	bool is_mono;
 	int sz;
 	int ret;
 
 	if (!entry || !cfg || !pal)
 		return -EINVAL;
 	sz = cfg->icon_out_size > 0 ? cfg->icon_out_size : MS_ICON_DEFAULT_SIZE;
+	is_self_out = strcmp(entry->icon_path, entry->out_path) == 0;
+	is_mono = cfg->icon_style == MS_ICON_STYLE_MATERIAL;
+	src = ((is_self_out || force) && entry->orig_icon_path[0] != '\0' &&
+	       g_file_test(entry->orig_icon_path, G_FILE_TEST_IS_REGULAR)) ?
+	      entry->orig_icon_path : entry->icon_path;
 
-	/* 规则 1：优先检查指向图标是否已为「圆形底盘 + 480x480」，符合即放行 */
-	if (!force &&
-	    ms_icon_verify_compliant(entry->icon_path, sz, &entry->info)) {
+	/* 规则 1：仅原色模式，源图标已是「圆形底盘+目标尺寸」直接放行 */
+	if (!force && !is_mono &&
+	    ms_icon_verify_compliant(src, sz, &entry->info)) {
 		entry->mode = MS_ICON_MODE_SCALE_ONLY;
 		entry->analyzed = true;
 		entry->compliant = true;
 		entry->generated = true;
 		entry->check_state = MS_ICON_CHK_PASSED_SRC;
-		mirror_compliant_file(entry->icon_path, entry->out_path);
+		mirror_compliant_file(src, entry->out_path);
 		return 0;
 	}
 
-	/* 先分析当前真实源图标并计算含源路径、模式与底盘色的强校验指纹 */
-	src = (force && entry->orig_icon_path[0] != '\0') ?
-	      entry->orig_icon_path : entry->icon_path;
+	/* 先分析原始源图标并计算含风格、模式与目标配色的强校验指纹 */
 	ret = ms_icon_analyze(src, &entry->info);
 	if (ret != 0) {
 		entry->check_state = MS_ICON_CHK_FAILED;
@@ -2237,11 +3226,14 @@ int ms_icon_auto_process_entry(struct ms_app_icon_entry *entry,
 	}
 	entry->mode = entry->info.recommended;
 	entry->analyzed = true;
-	plate = ms_icon_pick_plate(&entry->info, entry->mode, cfg, pal);
-	compute_icon_stamp(src, entry->mode, plate, sz,
+	if (is_mono)
+		ms_icon_pick_monochrome_colors(pal, &plate, &ink);
+	else
+		plate = ms_icon_pick_plate(&entry->info, entry->mode, cfg, pal);
+	compute_icon_stamp(src, entry->mode, cfg->icon_style, plate, ink, sz,
 			   NULL, 0, want_full, sizeof(want_full));
 
-	/* 规则 2：成品必须与当前源指纹精确一致且通过圆形+480 终检才放行 */
+	/* 规则 2：成品必须与当前源/风格/配色指纹精确一致且通过圆形终检才放行 */
 	if (!force && want_full[0] != '\0' &&
 	    read_png_ms_stamp(entry->out_path, got_stamp, sizeof(got_stamp)) &&
 	    strcmp(got_stamp, want_full) == 0 &&
@@ -2252,16 +3244,21 @@ int ms_icon_auto_process_entry(struct ms_app_icon_entry *entry,
 		return 0;
 	}
 
-	/* 规则 3：未合规或源皮肤已变化，按三分支规则转换并写入源指纹 */
-	ret = icon_process_stamped(src, entry->out_path, entry->mode,
-				   plate, sz, want_full);
+	/* 规则 3：按选定风格（原色 4x SSAA 或 Material 单色）渲染落盘 */
+	if (is_mono) {
+		ret = render_material_monochrome_circle(
+			src, entry->out_path, plate, ink, sz, want_full);
+	} else {
+		ret = icon_process_stamped(src, entry->out_path, entry->mode,
+					   plate, sz, want_full);
+	}
 	if (ret != 0) {
 		entry->check_state = MS_ICON_CHK_FAILED;
 		return ret;
 	}
 
-	/* 最终防死循环核验：非标准圆盘时回退圆盘+Logo 重绘并保留原指纹 */
-	if (!ms_icon_verify_compliant(entry->out_path, sz, NULL) &&
+	/* 原色模式防死循环回退：非标准圆盘时降级圆盘+Logo 重绘并保留原指纹 */
+	if (!is_mono && !ms_icon_verify_compliant(entry->out_path, sz, NULL) &&
 	    entry->mode != MS_ICON_MODE_PLATE_LOGO) {
 		entry->mode = MS_ICON_MODE_PLATE_LOGO;
 		plate = ms_icon_pick_plate(&entry->info, entry->mode, cfg, pal);

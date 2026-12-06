@@ -91,7 +91,7 @@ bool ms_shell_ipc_send_to(const char *sock_path, const char *cmd,
 {
 	struct sockaddr_un addr;
 	struct timeval tv;
-	char msg[128];
+	char msg[MS_PATH_MAX + 32];
 	char tmp[64];
 	int fd;
 	int n;
@@ -166,12 +166,12 @@ void ms_tune_allocator(void)
 {
 #ifdef __GLIBC__
 	/*
-	 * 遏制 glibc 每线程 64 MiB Arena 分裂并禁止 MMAP_THRESHOLD 动态抬升至
-	 * 32 MiB，使所有 >=128 KiB 的临时纹理/视频帧缓冲在 free 时即刻 munmap。
+	 * 遏制 glibc 每线程 64 MiB Arena 分裂并锁定 MMAP_THRESHOLD=64 KiB，
+	 * 使 >=64 KiB 临时图标/缩略图/表面缓冲在 free 时立即 munmap 归还内核。
 	 */
 	(void)mallopt(M_ARENA_MAX, 2);
-	(void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-	(void)mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+	(void)mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+	(void)mallopt(M_TRIM_THRESHOLD, 64 * 1024);
 #endif
 }
 

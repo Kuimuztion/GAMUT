@@ -64,6 +64,7 @@ void ms_config_defaults(struct ms_config *cfg)
 	cfg->ws_mode = MS_WS_AUTO;
 	cfg->ws_style = MS_WS_STYLE_COMPACT;
 	cfg->dock_mode = MS_DOCK_ALWAYS;
+	cfg->dock_pos = MS_DOCK_POS_BOTTOM;
 	cfg->module_flags = MS_MOD_DEFAULT;
 	copy_str(cfg->font_family, sizeof(cfg->font_family), "Roboto");
 	cfg->font_size = 13;
@@ -80,13 +81,14 @@ void ms_config_defaults(struct ms_config *cfg)
 	cfg->chip_alpha = 0.86;
 	cfg->border_alpha = 0.18;
 	cfg->chroma_boost = 1.00;
-	cfg->surface_tint = 0.10;
+	cfg->surface_tint = 0.22;
 	cfg->blur_noise = 0.04;
 	cfg->blur_saturation = 1.45;
 	memcpy(cfg->seeds, default_seeds, sizeof(default_seeds));
 	cfg->wall_luma = 0.35;
 	cfg->icon_out_size = 480;
 	cfg->icon_plate = MS_PLATE_SMART;
+	cfg->icon_style = MS_ICON_STYLE_COLOR;
 	cfg->icon_scan_interval = 30;
 	cfg->ui_lang = MS_LANG_ZH_CN;
 	cfg->kbd_repeat_delay = 120;
@@ -127,6 +129,9 @@ void ms_config_clamp(struct ms_config *cfg)
 	if (cfg->dock_mode < MS_DOCK_ALWAYS ||
 	    cfg->dock_mode > MS_DOCK_HIDDEN)
 		cfg->dock_mode = MS_DOCK_ALWAYS;
+	if (cfg->dock_pos < MS_DOCK_POS_BOTTOM ||
+	    cfg->dock_pos > MS_DOCK_POS_RIGHT)
+		cfg->dock_pos = MS_DOCK_POS_BOTTOM;
 	if (cfg->font_family[0] == '\0')
 		copy_str(cfg->font_family, sizeof(cfg->font_family), "Roboto");
 
@@ -144,6 +149,9 @@ void ms_config_clamp(struct ms_config *cfg)
 	if (cfg->icon_plate < MS_PLATE_SMART ||
 	    cfg->icon_plate > MS_PLATE_DARK)
 		cfg->icon_plate = MS_PLATE_SMART;
+	if (cfg->icon_style != MS_ICON_STYLE_COLOR &&
+	    cfg->icon_style != MS_ICON_STYLE_MATERIAL)
+		cfg->icon_style = MS_ICON_STYLE_COLOR;
 	if (cfg->icon_scan_interval != 15 && cfg->icon_scan_interval != 30 &&
 	    cfg->icon_scan_interval != 45 && cfg->icon_scan_interval != 60)
 		cfg->icon_scan_interval = 30;
@@ -154,7 +162,7 @@ void ms_config_clamp(struct ms_config *cfg)
 	cfg->chip_alpha = clamp_double(cfg->chip_alpha, 0.30, 1.00);
 	cfg->border_alpha = clamp_double(cfg->border_alpha, 0.00, 0.45);
 	cfg->chroma_boost = clamp_double(cfg->chroma_boost, 0.60, 1.40);
-	cfg->surface_tint = clamp_double(cfg->surface_tint, 0.02, 0.24);
+	cfg->surface_tint = clamp_double(cfg->surface_tint, 0.04, 0.45);
 	cfg->blur_noise = clamp_double(cfg->blur_noise, 0.00, 0.15);
 	cfg->blur_saturation = clamp_double(cfg->blur_saturation, 0.80, 2.50);
 	cfg->wall_luma = clamp_double(cfg->wall_luma, 0.00, 1.00);
@@ -278,6 +286,17 @@ static void read_enums(GKeyFile *kf, struct ms_config *cfg)
 		g_free(str);
 	}
 
+	str = g_key_file_get_string(kf, "layout", "dock_pos", NULL);
+	if (str) {
+		if (strcmp(str, "left") == 0)
+			cfg->dock_pos = MS_DOCK_POS_LEFT;
+		else if (strcmp(str, "right") == 0)
+			cfg->dock_pos = MS_DOCK_POS_RIGHT;
+		else
+			cfg->dock_pos = MS_DOCK_POS_BOTTOM;
+		g_free(str);
+	}
+
 	str = g_key_file_get_string(kf, "ui", "language", NULL);
 	if (str) {
 		if (strcmp(str, "en") == 0)
@@ -293,6 +312,15 @@ static void read_enums(GKeyFile *kf, struct ms_config *cfg)
 			cfg->wall_kind = MS_WALL_LIVE;
 		else
 			cfg->wall_kind = MS_WALL_STATIC;
+		g_free(str);
+	}
+
+	str = g_key_file_get_string(kf, "icons", "style", NULL);
+	if (str) {
+		if (strcmp(str, "material") == 0 || strcmp(str, "1") == 0)
+			cfg->icon_style = MS_ICON_STYLE_MATERIAL;
+		else
+			cfg->icon_style = MS_ICON_STYLE_COLOR;
 		g_free(str);
 	}
 }
@@ -335,6 +363,9 @@ static void read_strings_and_seeds(GKeyFile *kf, struct ms_config *cfg)
 				cfg->module_flags |= MS_MOD_NOTIF |
 						     MS_MOD_CLIPBOARD |
 						     MS_MOD_DEVICES;
+			if (ver < 6)
+				cfg->module_flags |= MS_MOD_BLUETOOTH |
+						     MS_MOD_UPDATES;
 		}
 	}
 
@@ -376,6 +407,13 @@ static void read_wallpaper_keys(GKeyFile *kf, struct ms_config *cfg)
 		if (g_file_test(s, G_FILE_TEST_IS_REGULAR))
 			copy_str(cfg->live_preview,
 				 sizeof(cfg->live_preview), s);
+		g_free(s);
+	}
+	s = g_key_file_get_string(kf, "wallpaper", "static_dir", NULL);
+	if (s) {
+		if (g_file_test(s, G_FILE_TEST_IS_DIR))
+			copy_str(cfg->static_wall_dir,
+				 sizeof(cfg->static_wall_dir), s);
 		g_free(s);
 	}
 	s = g_key_file_get_string(kf, "wallpaper", "steam_we_dir", NULL);
@@ -541,6 +579,18 @@ static const char *dock_mode_name(enum ms_dock_mode mode)
 	}
 }
 
+static const char *dock_pos_name(enum ms_dock_pos pos)
+{
+	switch (pos) {
+	case MS_DOCK_POS_LEFT:
+		return "left";
+	case MS_DOCK_POS_RIGHT:
+		return "right";
+	default:
+		return "bottom";
+	}
+}
+
 /*
  * ms_config_save_to - 将完整内存配置序列化为分层 INI 并原子写入磁盘
  *
@@ -586,13 +636,15 @@ int ms_config_save_to(const char *path, const struct ms_config *cfg)
 	g_key_file_set_string(kf, "layout", "bar_style",
 			      cfg->bar_style == MS_BAR_FULLBAR ?
 			      "fullbar" : "islands");
-	g_key_file_set_integer(kf, "layout", "config_version", 5);
+	g_key_file_set_integer(kf, "layout", "config_version", 6);
 	g_key_file_set_string(kf, "layout", "ws_mode",
 			      ws_mode_name(cfg->ws_mode));
 	g_key_file_set_string(kf, "layout", "ws_style",
 			      ws_style_name(cfg->ws_style));
 	g_key_file_set_string(kf, "layout", "dock_mode",
 			      dock_mode_name(cfg->dock_mode));
+	g_key_file_set_string(kf, "layout", "dock_pos",
+			      dock_pos_name(cfg->dock_pos));
 	g_key_file_set_integer(kf, "layout", "module_flags",
 			       (int)cfg->module_flags);
 	g_key_file_set_integer(kf, "layout", "bar_height", cfg->bar_height);
@@ -621,6 +673,9 @@ int ms_config_save_to(const char *path, const struct ms_config *cfg)
 			       cfg->icon_scan_interval);
 	g_key_file_set_integer(kf, "icons", "plate_style",
 			       (int)cfg->icon_plate);
+	g_key_file_set_string(kf, "icons", "style",
+			      cfg->icon_style == MS_ICON_STYLE_MATERIAL ?
+			      "material" : "color");
 	g_key_file_set_string(kf, "ui", "language",
 			      cfg->ui_lang == MS_LANG_EN ? "en" : "zh_CN");
 
@@ -660,6 +715,9 @@ int ms_config_save_to(const char *path, const struct ms_config *cfg)
 			       cfg->wall_auto_rotate);
 	g_key_file_set_integer(kf, "wallpaper", "rotate_minutes",
 			       cfg->wall_rotate_min);
+	if (cfg->static_wall_dir[0] != '\0')
+		g_key_file_set_string(kf, "wallpaper", "static_dir",
+				      cfg->static_wall_dir);
 	if (cfg->steam_we_dir[0] != '\0')
 		g_key_file_set_string(kf, "wallpaper", "steam_we_dir",
 				      cfg->steam_we_dir);

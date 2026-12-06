@@ -20,6 +20,7 @@
 
 #include "calendar.h"
 #include "i18n.h"
+#include "m3_widgets.h"
 #include "shell_ipc.h"
 #include "theme_css.h"
 
@@ -37,6 +38,7 @@
 struct cal_state {
 	GtkWidget		*win;
 	GtkCssProvider		*css;
+	struct ms_flower_clock	*flower_clk;
 	GtkWidget		*time_lbl;
 	GtkWidget		*date_pill;
 	GtkWidget		*wk_pill;
@@ -369,7 +371,9 @@ static void dismiss_calendar(struct cal_state *st)
 			g_source_remove(st->tick_id);
 			st->tick_id = 0;
 		}
+		ms_flower_clock_set_active(st->flower_clk, false);
 		gtk_widget_set_visible(st->win, FALSE);
+		ms_trim_heap();
 	} else {
 		gtk_window_close(GTK_WINDOW(st->win));
 	}
@@ -400,6 +404,7 @@ static void present_calendar(struct cal_state *st)
 	}
 	if (st->tick_id == 0)
 		st->tick_id = g_timeout_add_seconds(1, on_clock_tick, st);
+	ms_flower_clock_set_active(st->flower_clk, true);
 	gtk_widget_set_visible(st->win, TRUE);
 	gtk_window_present(GTK_WINDOW(st->win));
 }
@@ -467,6 +472,7 @@ static void reload_cal_theme(void *data)
 	ms_palette_generate(&st->cfg, &st->pal);
 	if (st->css)
 		ms_theme_css_apply(st->css, &st->pal, st->cfg.font_family);
+	ms_flower_clock_set_palette(st->flower_clk, &st->pal);
 	if (st->win && gtk_layer_is_supported())
 		gtk_layer_set_margin(GTK_WINDOW(st->win),
 				     GTK_LAYER_SHELL_EDGE_TOP,
@@ -512,12 +518,18 @@ static void on_cal_destroy(GtkWidget *w, gpointer data)
 
 static GtkWidget *build_hero_box(struct cal_state *st)
 {
-	GtkWidget *hero = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+	GtkWidget *hero = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+	GtkWidget *right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 	GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	GtkWidget *pills = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	GtkWidget *close_btn = gtk_button_new();
 
 	gtk_widget_add_css_class(hero, "ms-cal-hero");
+
+	/* 左侧 12 瓣花瓣/扇贝模拟表盘（M3 Expressive） */
+	st->flower_clk = ms_flower_clock_new(112, &st->pal);
+	gtk_widget_set_valign(ms_flower_clock_widget(st->flower_clk),
+			      GTK_ALIGN_CENTER);
 
 	st->time_lbl = gtk_label_new("00:00:00");
 	gtk_label_set_xalign(GTK_LABEL(st->time_lbl), 0.0);
@@ -543,8 +555,13 @@ static GtkWidget *build_hero_box(struct cal_state *st)
 	gtk_box_append(GTK_BOX(pills), st->date_pill);
 	gtk_box_append(GTK_BOX(pills), st->wk_pill);
 
-	gtk_box_append(GTK_BOX(hero), top);
-	gtk_box_append(GTK_BOX(hero), pills);
+	gtk_widget_set_hexpand(right, TRUE);
+	gtk_widget_set_valign(right, GTK_ALIGN_CENTER);
+	gtk_box_append(GTK_BOX(right), top);
+	gtk_box_append(GTK_BOX(right), pills);
+
+	gtk_box_append(GTK_BOX(hero), ms_flower_clock_widget(st->flower_clk));
+	gtk_box_append(GTK_BOX(hero), right);
 	return hero;
 }
 
@@ -680,8 +697,10 @@ static void init_calendar_window(GtkApplication *app, struct cal_state *st)
 	populate_grid(st);
 	if (st->daemon_mode) {
 		gtk_widget_set_visible(st->win, FALSE);
+		ms_trim_heap();
 	} else {
 		st->tick_id = g_timeout_add_seconds(1, on_clock_tick, st);
+		ms_flower_clock_set_active(st->flower_clk, true);
 		st->sig_usr2 = g_unix_signal_add(SIGUSR2, on_cal_sigusr2, st);
 		st->cfg_mon = ms_theme_watch_settings(reload_cal_theme, st);
 		save_cal_pid();
@@ -778,6 +797,7 @@ void ms_calendar_daemon_reload(struct ms_cal_handle *h,
 		return;
 	h->st->cfg = *cfg;
 	h->st->pal = *pal;
+	ms_flower_clock_set_palette(h->st->flower_clk, pal);
 	if (h->st->win && gtk_layer_is_supported())
 		gtk_layer_set_margin(GTK_WINDOW(h->st->win),
 				     GTK_LAYER_SHELL_EDGE_TOP,

@@ -72,6 +72,18 @@ enum ms_dock_mode {
 };
 
 /*
+ * enum ms_dock_pos - 任务栏屏幕停靠边缘位置
+ * @MS_DOCK_POS_BOTTOM: 停靠屏幕底部居中（默认横向浮岛）
+ * @MS_DOCK_POS_LEFT:   停靠屏幕左侧居中（Ubuntu 风格纵向浮岛）
+ * @MS_DOCK_POS_RIGHT:  停靠屏幕右侧居中（纵向浮岛）
+ */
+enum ms_dock_pos {
+	MS_DOCK_POS_BOTTOM	= 0,
+	MS_DOCK_POS_LEFT	= 1,
+	MS_DOCK_POS_RIGHT	= 2,
+};
+
+/*
  * enum ms_plate_style - 圆形图标底盘配色策略
  * @MS_PLATE_SMART:    依据 Logo 明暗自动选纯白或 Material 深灰底盘
  * @MS_PLATE_MATERIAL: 跟随当前壁纸动态生成的 Material 3 容器色
@@ -83,6 +95,16 @@ enum ms_plate_style {
 	MS_PLATE_MATERIAL	= 1,
 	MS_PLATE_WHITE		= 2,
 	MS_PLATE_DARK		= 3,
+};
+
+/*
+ * enum ms_icon_style - 应用圆形图标视觉风格
+ * @MS_ICON_STYLE_COLOR:    原色圆形（保留原有色彩，4x SSAA 圆形化，默认）
+ * @MS_ICON_STYLE_MATERIAL: Material 主题单色（随壁纸与深浅动态取色圆形图标）
+ */
+enum ms_icon_style {
+	MS_ICON_STYLE_COLOR	= 0,
+	MS_ICON_STYLE_MATERIAL	= 1,
 };
 
 /*
@@ -137,9 +159,12 @@ enum ms_center_col {
 #define MS_MOD_DEVICES		(1U << 16)	/* 左上角设备与分区入口按钮 */
 #define MS_MOD_FOCUS_MOUSE	(1U << 17)	/* 鼠标悬停自动聚焦窗口 */
 #define MS_MOD_WARP_MOUSE	(1U << 18)	/* 切换窗口时指针自动跟随 */
+#define MS_MOD_BLUETOOTH	(1U << 19)	/* 顶栏右侧蓝牙快捷芯片 */
+#define MS_MOD_UPDATES		(1U << 20)	/* 顶栏右侧软件管理快捷芯片 */
 
 #define MS_MOD_DEFAULT		(MS_MOD_MEDIA | \
 				 MS_MOD_METRICS | MS_MOD_NETWORK | \
+				 MS_MOD_BLUETOOTH | MS_MOD_UPDATES | \
 				 MS_MOD_AUDIO | MS_MOD_MIC | \
 				 MS_MOD_TRAY | MS_MOD_NIRI_BLUR | \
 				 MS_MOD_APPLY_WALL | MS_MOD_BOTTOM_DOCK | \
@@ -164,14 +189,15 @@ struct ms_rgb {
  * @bar_style:       顶栏形态（enum ms_bar_style）
  * @ws_mode:         工作区后端选择（enum ms_ws_mode）
  * @ws_style:        左上角工作区显示样式（enum ms_ws_style）
- * @dock_mode:       底部任务栏显示模式（enum ms_dock_mode）
+ * @dock_mode:       任务栏显示与自动收起模式（enum ms_dock_mode）
+ * @dock_pos:        任务栏停靠边缘位置（enum ms_dock_pos）
  * @module_flags:    MS_MOD_* 功能开关位掩码
  * @wallpaper:       壁纸绝对路径（UTF-8，空串表示未指定）
  * @font_family:     顶栏 UI 主字体族名（默认 "Inter"）
  * @font_size:       顶栏正文字号，单位 px，范围 11..20
  * @icon_size:       Material Icons 图标字号，单位 px，范围 13..24
  * @bar_height:      顶栏高度，单位 px，范围 28..54
- * @dock_height:     底部任务栏高度，单位 px，范围 36..76
+ * @dock_height:     任务栏尺寸（底为高、左右为宽），单位 px，范围 36..76
  * @margin_top:      顶栏距屏幕上边缘外边距，单位 px，范围 0..24
  * @margin_side:     顶栏距屏幕左右边缘外边距，单位 px，范围 0..36
  * @island_radius:   悬浮岛或通栏外框圆角，单位 px，范围 0..26
@@ -189,6 +215,7 @@ struct ms_rgb {
  * @wall_luma:       壁纸平均相对亮度，范围 0.0..1.0（供自动明暗使用）
  * @icon_out_size:      图标工厂输出像素尺寸（默认 480，范围 128..1024）
  * @icon_plate:         圆形图标底盘配色策略（enum ms_plate_style）
+ * @icon_style:         圆形图标视觉风格（原色圆形或 Material 主题单色）
  * @icon_scan_interval: 应用图标自动巡检刷新间隔秒数（仅 15/30/45/60，默认 30）
  * @ui_lang:            Material Shell 自身界面语言（默认 MS_LANG_ZH_CN）
  * @kbd_repeat_delay: 键盘按键重复延迟（默认 120 ms，范围 80..800）
@@ -210,6 +237,7 @@ struct ms_rgb {
  * @win_center_col:   Niri 聚焦列自动居中策略（默认 MS_CENTER_NEVER）
  * @notify_timeout_sec: 通知显示时长秒数（0=不通知，3/5/8 秒，默认 3）
  * @wall_kind:          当前壁纸类型（MS_WALL_STATIC 或 MS_WALL_LIVE）
+ * @static_wall_dir:    自定义静态壁纸目录（空串回退 ~/Pictures/Wallpapers）
  * @live_wallpaper:     当前选中的动态壁纸项目目录（空串表示未选择）
  * @live_preview:       当前动态壁纸的静态封面路径（供预览与单次静态取色）
  * @steam_we_dir:       已缓存的 Steam Wallpaper Engine 创意工坊 431960 路径
@@ -223,6 +251,7 @@ struct ms_config {
 	enum ms_ws_mode		ws_mode;
 	enum ms_ws_style	ws_style;
 	enum ms_dock_mode	dock_mode;
+	enum ms_dock_pos	dock_pos;
 	unsigned int		module_flags;
 	char			wallpaper[MS_PATH_MAX];
 	char			font_family[MS_FONT_MAX];
@@ -247,6 +276,7 @@ struct ms_config {
 	double			wall_luma;
 	int			icon_out_size;
 	enum ms_plate_style	icon_plate;
+	enum ms_icon_style	icon_style;
 	int			icon_scan_interval;
 	enum ms_ui_lang		ui_lang;
 	int			kbd_repeat_delay;
@@ -268,6 +298,7 @@ struct ms_config {
 	enum ms_center_col	win_center_col;
 	int			notify_timeout_sec;
 	enum ms_wall_kind	wall_kind;
+	char			static_wall_dir[MS_PATH_MAX];
 	char			live_wallpaper[MS_PATH_MAX];
 	char			live_preview[MS_PATH_MAX];
 	char			steam_we_dir[MS_PATH_MAX];

@@ -145,11 +145,34 @@ int ms_bar_reload(bool need_restart);
 bool ms_render_use_niri_modules(const struct ms_config *cfg);
 
 /*
+ * ms_wallpaper_set_transition_hook - 注册守护进程内直调壁纸圆形过渡钩子
+ * @fn: 过渡启动回调（传入目标壁纸路径），传入 NULL 表示注销
+ * @ud: 透传给 @fn 的用户上下文
+ *
+ * 避免 shell-daemon 自身轮换壁纸时向自身 Unix 套接字发起阻塞自连。
+ * 线程安全: 否（仅主线程初始化/销毁阶段调用）。
+ */
+void ms_wallpaper_set_transition_hook(void (*fn)(const char *path, void *ud),
+				      void *ud);
+
+/*
+ * ms_wallpaper_apply_swaybg_now - 立即切换底层 swaybg 静态壁纸（无过渡幕布）
+ * @path: 壁纸常规文件绝对路径（UTF-8），非 NULL
+ *
+ * 供冷启动及 --wall-fade 幕布背后静默替换底层壁纸调用。
+ *
+ * 返回值: 0 成功；-EINVAL/-ENOENT/-EIO 失败。
+ * 线程安全: 否。
+ */
+int ms_wallpaper_apply_swaybg_now(const char *path);
+
+/*
  * ms_wallpaper_apply_desktop - 直接将指定图片设为当前桌面会话壁纸
  * @path: 壁纸常规文件绝对路径（UTF-8），非 NULL
  *
  * 会话适配策略：
- *   - Niri 会话（存在 NIRI_SOCKET）：重启托管的 swaybg -m fill -i @path；
+ *   - Niri 会话（存在 NIRI_SOCKET）：若存在上一张不同静态壁纸，自动拉起
+ *     零常驻内存的 --wall-fade 交叉淡入淡出过渡，并在幕布后静默替换 swaybg；
  *   - KDE Plasma 会话：调用 plasma-apply-wallpaperimage @path。
  *
  * 返回值: 0 已下发更换指令；-EINVAL 参数非法；-ENOENT 文件或工具缺失；

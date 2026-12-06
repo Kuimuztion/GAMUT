@@ -377,10 +377,12 @@ static void dismiss_launcher(struct launcher_state *st)
 	if (!st->win)
 		return;
 	st->preedit_active = false;
-	if (st->daemon_mode)
+	if (st->daemon_mode) {
 		gtk_widget_set_visible(st->win, FALSE);
-	else
+		ms_trim_heap();
+	} else {
 		gtk_window_close(GTK_WINDOW(st->win));
+	}
 }
 
 static void launch_and_close(struct launcher_state *st, GAppInfo *info)
@@ -1342,6 +1344,26 @@ void ms_launcher_daemon_reload(struct ms_launcher_handle *h,
 		filter_apps(h->st, gtk_editable_get_text(
 				GTK_EDITABLE(h->st->entry)));
 	}
+}
+
+void ms_launcher_refresh_icons(struct ms_launcher_handle *h)
+{
+	struct launcher_state *st;
+	char *query = NULL;
+
+	if (!h || !h->st || h->st->cleaned_up || !h->st->flow)
+		return;
+	st = h->st;
+	if (st->entry) {
+		const char *cur = gtk_editable_get_text(
+			GTK_EDITABLE(st->entry));
+
+		query = g_strdup(cur);
+	}
+	repopulate_apps(st);
+	if (query && query[0] != '\0')
+		filter_apps(st, query);
+	g_free(query);
 }
 
 /*

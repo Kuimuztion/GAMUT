@@ -556,6 +556,19 @@ int ms_keybinds_load_defaults(struct ms_keybind_list *list)
 	ret = push_default_spec(list, "Mod+Print", "Region Screenshot",
 				"repeat=false", s_reg->str);
 	g_string_free(s_reg, TRUE);
+	if (ret != 0)
+		return ret;
+
+	{
+		GString *s_hub = g_string_new("spawn ");
+
+		append_kdl_quoted(s_hub, bin);
+		g_string_append(s_hub, " \"--hub\";");
+		ret = push_default_spec(list, "Mod+H",
+					"Open Software & Control Hub",
+					"repeat=false", s_hub->str);
+		g_string_free(s_hub, TRUE);
+	}
 	return ret;
 }
 
@@ -736,7 +749,8 @@ static bool is_known_default_title(const char *title, const char *action)
 	if (title && title[0] != '\0') {
 		if (strcmp(title, "Toggle App Launcher") == 0 ||
 		    strcmp(title, "Fullscreen Screenshot") == 0 ||
-		    strcmp(title, "Region Screenshot") == 0)
+		    strcmp(title, "Region Screenshot") == 0 ||
+		    strcmp(title, "Open Software & Control Hub") == 0)
 			return true;
 		for (i = 0; i < G_N_ELEMENTS(base_defaults); ++i) {
 			if (strcmp(title, base_defaults[i].title) == 0)

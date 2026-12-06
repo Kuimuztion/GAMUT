@@ -24,8 +24,8 @@
 #include "wall_lib.h"
 #include "wall_ui.h"
 
-#define WALL_UI_THUMB_W		288	/* 缩略图解码宽（16:9，兼顾 2x） */
-#define WALL_UI_THUMB_H		162	/* 缩略图解码高度（16:9） */
+#define WALL_UI_THUMB_W		240	/* 缩略图解码宽（16:9，清晰省内存） */
+#define WALL_UI_THUMB_H		135	/* 缩略图解码高度（16:9） */
 #define WALL_UI_WORKERS		2	/* 并发磁盘缩略图解码线程数 */
 
 static const int rotate_mins_table[5] = { 2, 6, 10, 20, 30 };
@@ -103,6 +103,7 @@ struct wall_alive_guard {
 
 struct static_scan_job {
 	struct wall_ui_state		*st;
+	char				root_dir[MS_PATH_MAX];
 	struct ms_static_wall_list	list;
 	struct wall_alive_guard		*guard;
 };
@@ -135,6 +136,7 @@ struct wall_ui_state {
 	/* 静态壁纸子页 */
 	GtkWidget			*static_flow;
 	GtkWidget			*static_cnt_lbl;
+	GtkWidget			*static_dir_sub;
 	GtkWidget			*static_empty_lbl;
 	struct wall_card_slot		*static_cards;
 	size_t				static_cnt;
@@ -373,11 +375,23 @@ static void on_static_card_clicked(GtkButton *btn, gpointer data)
 	struct ms_rgb seeds[MS_SEED_COUNT];
 	double luma = st->cfg->wall_luma;
 	bool set_desk = (st->cfg->module_flags & MS_MOD_APPLY_WALL) != 0;
+	char tpath[MS_PATH_MAX];
+	const char *sample_src = path;
 	int wret = 0;
 
 	if (!path || path[0] == '\0')
 		return;
-	if (ms_palette_sample_image(path, seeds, &luma) == 0) {
+	/* 先行触发桌面壁纸圆形扩张（<1ms IPC），与下方取色并行零停顿 */
+	if (set_desk)
+		wret = ms_wallpaper_apply_desktop(path);
+	/* 优先从已生成的 240x135 缩略图高速取色（<3ms），免二次解码 4K 原图 */
+	if (ms_thumb_cache_path(path, WALL_UI_THUMB_W, WALL_UI_THUMB_H, false,
+				tpath, sizeof(tpath)) == 0 &&
+	    g_file_test(tpath, G_FILE_TEST_IS_REGULAR))
+		sample_src = tpath;
+	if (ms_palette_sample_image(sample_src, seeds, &luma) == 0 ||
+	    (sample_src != path &&
+	     ms_palette_sample_image(path, seeds, &luma) == 0)) {
 		memcpy(st->cfg->seeds, seeds, sizeof(seeds));
 		st->cfg->wall_luma = luma;
 	}
@@ -385,8 +399,6 @@ static void on_static_card_clicked(GtkButton *btn, gpointer data)
 	snprintf(st->cfg->wallpaper, sizeof(st->cfg->wallpaper), "%s", path);
 	ms_config_save(st->cfg);
 
-	if (set_desk)
-		wret = ms_wallpaper_apply_desktop(path);
 	ms_wall_ui_sync(st->root);
 	notify_apply(st, true, false);
 	if (set_desk && wret == 0)
@@ -492,7 +504,7 @@ static void build_static_cards(struct wall_ui_state *st,
 	char cnt_buf[48];
 	size_t i;
 
-	ms_wall_static_root(root, sizeof(root));
+	ms_wall_static_dir_for_cfg(st->cfg, root, sizeof(root));
 	rlen = strlen(root);
 
 	cancel_batch(&st->static_batch);
@@ -590,7 +602,7 @@ static gpointer static_scan_worker(gpointer data)
 {
 	struct static_scan_job *job = data;
 
-	ms_wall_scan_static(&job->list);
+	ms_wall_scan_static_dir(job->root_dir, &job->list);
 	g_idle_add(on_static_scan_done, job);
 	return NULL;
 }
@@ -605,11 +617,65 @@ static void start_static_scan(struct wall_ui_state *st)
 	st->static_scanning = true;
 	job = g_new0(struct static_scan_job, 1);
 	job->st = st;
+	ms_wall_static_dir_for_cfg(st->cfg, job->root_dir,
+				   sizeof(job->root_dir));
 	g_atomic_int_inc(&st->guard->refcnt);
 	job->guard = st->guard;
 	ms_static_wall_list_init(&job->list);
 	th = g_thread_new("ms-static-scan", static_scan_worker, job);
 	g_thread_unref(th);
+}
+
+static void on_static_dir_picked(GObject *src, GAsyncResult *res,
+				 gpointer data)
+{
+	struct wall_ui_state *st = data;
+	GtkFileDialog *dlg = GTK_FILE_DIALOG(src);
+	GFile *folder = gtk_file_dialog_select_folder_finish(dlg, res, NULL);
+	char *path;
+
+	if (!folder)
+		return;
+	path = g_file_get_path(folder);
+	g_object_unref(folder);
+	if (!path || !g_file_test(path, G_FILE_TEST_IS_DIR)) {
+		g_free(path);
+		return;
+	}
+	snprintf(st->cfg->static_wall_dir, sizeof(st->cfg->static_wall_dir),
+		 "%s", path);
+	ms_config_save(st->cfg);
+	if (st->static_dir_sub)
+		gtk_label_set_text(GTK_LABEL(st->static_dir_sub), path);
+	st->static_loaded = false;
+	start_static_scan(st);
+	notify_status(st, ms_tr(
+		"已更新静态壁纸目录并写入用户配置，正在扫描...",
+		"Static wallpaper directory saved to config, scanning..."));
+	g_free(path);
+}
+
+static void on_choose_static_dir_clicked(GtkButton *btn, gpointer data)
+{
+	struct wall_ui_state *st = data;
+	GtkFileDialog *dlg = gtk_file_dialog_new();
+	GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(btn));
+	GtkWindow *win = GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL;
+	char cur_dir[MS_PATH_MAX];
+
+	gtk_file_dialog_set_title(dlg, ms_tr(
+		"选择静态壁纸目录", "Select Static Wallpaper Directory"));
+	if (ms_wall_static_dir_for_cfg(st->cfg, cur_dir,
+				       sizeof(cur_dir)) == 0 &&
+	    g_file_test(cur_dir, G_FILE_TEST_IS_DIR)) {
+		GFile *init = g_file_new_for_path(cur_dir);
+
+		gtk_file_dialog_set_initial_folder(dlg, init);
+		g_object_unref(init);
+	}
+	gtk_file_dialog_select_folder(dlg, win, NULL,
+				      on_static_dir_picked, st);
+	g_object_unref(dlg);
 }
 
 /* ---------- 动态壁纸异步扫描（缓存 Steam 路径，后续仅检查新增） ---------- */
@@ -810,6 +876,18 @@ static void on_back_home_clicked(GtkButton *btn, gpointer data)
 
 	(void)btn;
 	gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "home");
+	/* 返回主页立即释放离屏壁纸卡片纹理与解码批次，降低常驻堆占用 */
+	cancel_batch(&st->static_batch);
+	cancel_batch(&st->live_batch);
+	clear_flowbox(st->static_flow);
+	g_clear_pointer(&st->static_cards, g_free);
+	st->static_cnt = 0;
+	st->static_loaded = false;
+	clear_flowbox(st->live_flow);
+	g_clear_pointer(&st->live_cards, g_free);
+	st->live_cnt = 0;
+	st->live_loaded = false;
+	ms_trim_heap();
 }
 
 static void on_refresh_static_clicked(GtkButton *btn, gpointer data)
@@ -1039,13 +1117,27 @@ static GtkWidget *build_home_view(struct wall_ui_state *st,
 	gtk_widget_add_css_class(st->static_badge, "ms-badge");
 	gtk_widget_add_css_class(st->static_badge, "ms-badge-pri");
 	gtk_box_append(GTK_BOX(st_ctrl), st->static_badge);
+	{
+		GtkWidget *dir_btn = gtk_button_new();
+		GtkWidget *drow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+
+		gtk_box_append(GTK_BOX(drow), make_micon("folder_open", 12));
+		gtk_box_append(GTK_BOX(drow), gtk_label_new(
+			ms_tr("选择目录", "Folder")));
+		gtk_button_set_child(GTK_BUTTON(dir_btn), drow);
+		gtk_widget_add_css_class(dir_btn, "ms-outlined");
+		set_pointer(dir_btn);
+		g_signal_connect(dir_btn, "clicked",
+				 G_CALLBACK(on_choose_static_dir_clicked), st);
+		gtk_box_append(GTK_BOX(st_ctrl), dir_btn);
+	}
 	gtk_box_append(GTK_BOX(st_ctrl), make_nav_pill_btn(
 		ms_tr("静态壁纸", "Static Wallpapers"),
 		G_CALLBACK(on_open_static_clicked), st));
 	gtk_box_append(GTK_BOX(grp), make_tile_row(
 		"photo_library", ms_tr("静态壁纸", "Static Wallpapers"),
-		ms_tr("预览并选择 ~/Pictures/Wallpapers 的全部图片（含子目录）",
-		      "Preview & pick all images in ~/Pictures/Wallpapers"),
+		ms_tr("预览并选择静态壁纸目录中的全部图片（支持自定义目录）",
+		      "Preview & pick all images in your wallpaper directory"),
 		"ms-tile-top", st_ctrl));
 
 	st->live_badge = gtk_label_new(ms_tr("当前使用", "Active"));
@@ -1171,17 +1263,34 @@ static GtkWidget *build_static_view(struct wall_ui_state *st)
 {
 	GtkWidget *body;
 	GtkWidget *page = make_scroll_box(&body);
-	GtkWidget *hdr = make_subpage_header(
-		st, ms_tr("静态壁纸", "Static Wallpapers"), false,
-		ms_tr("~/Pictures/Wallpapers（含全部子目录，点击即应用）",
-		      "~/Pictures/Wallpapers (all subdirectories)"),
-		&st->static_cnt_lbl, NULL,
+	char dir_buf[MS_PATH_MAX];
+	GtkWidget *hdr;
+	GtkWidget *dir_btn = gtk_button_new();
+	GtkWidget *drow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+
+	if (ms_wall_static_dir_for_cfg(st->cfg, dir_buf,
+				       sizeof(dir_buf)) != 0)
+		snprintf(dir_buf, sizeof(dir_buf), "~/Pictures/Wallpapers");
+	hdr = make_subpage_header(
+		st, ms_tr("静态壁纸", "Static Wallpapers"), false, dir_buf,
+		&st->static_cnt_lbl, &st->static_dir_sub,
 		G_CALLBACK(on_refresh_static_clicked));
+
+	gtk_box_append(GTK_BOX(drow), make_micon("folder_open", 12));
+	gtk_box_append(GTK_BOX(drow), gtk_label_new(
+		ms_tr("选择目录", "Folder")));
+	gtk_button_set_child(GTK_BUTTON(dir_btn), drow);
+	gtk_widget_add_css_class(dir_btn, "ms-outlined");
+	gtk_widget_set_valign(dir_btn, GTK_ALIGN_CENTER);
+	set_pointer(dir_btn);
+	g_signal_connect(dir_btn, "clicked",
+			 G_CALLBACK(on_choose_static_dir_clicked), st);
+	gtk_box_append(GTK_BOX(hdr), dir_btn);
 
 	st->static_flow = make_wall_flowbox();
 	st->static_empty_lbl = gtk_label_new(ms_tr(
-		"未在 ~/Pictures/Wallpapers 中找到图片文件",
-		"No images found in ~/Pictures/Wallpapers"));
+		"未在当前壁纸目录中找到图片文件，可点击「选择目录」切换",
+		"No images found in current directory; choose another folder"));
 	gtk_widget_add_css_class(st->static_empty_lbl, "ms-muted");
 	gtk_widget_set_visible(st->static_empty_lbl, FALSE);
 

@@ -137,6 +137,32 @@ int ms_wall_scan_static_dir(const char *root_dir,
 int ms_wall_scan_static(struct ms_static_wall_list *out);
 
 /*
+ * ms_wall_static_dir_for_cfg - 解析当前生效的静态壁纸根目录
+ * @cfg: 当前用户配置，可为 NULL（为 NULL 或未配置时回退默认目录）
+ * @buf: 接收目录绝对路径的缓冲区，非 NULL
+ * @cap: 缓冲区字节容量
+ *
+ * 若配置中记录的 static_wall_dir 非空且为有效目录则优先使用，否则自动回退
+ * ~/Pictures/Wallpapers，绝不硬编码特定用户路径。
+ *
+ * 返回值: 0 成功；负 errno 失败。
+ * 线程安全: 是。
+ */
+int ms_wall_static_dir_for_cfg(const struct ms_config *cfg,
+			       char *buf, size_t cap);
+
+/*
+ * ms_wall_scan_static_cfg - 按配置中的静态壁纸目录递归扫描全部壁纸图片
+ * @cfg: 当前用户配置，可为 NULL
+ * @out: 输出列表，非 NULL
+ *
+ * 返回值: 0 成功；负 errno 失败。
+ * 线程安全: 是。
+ */
+int ms_wall_scan_static_cfg(const struct ms_config *cfg,
+			    struct ms_static_wall_list *out);
+
+/*
  * ms_live_wall_list_init - 初始化空的动态壁纸列表
  * @list: 目标列表，非 NULL
  *

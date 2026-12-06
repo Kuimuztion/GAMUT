@@ -218,6 +218,29 @@ int ms_wall_scan_static(struct ms_static_wall_list *out)
 	return ms_wall_scan_static_dir(root, out);
 }
 
+int ms_wall_static_dir_for_cfg(const struct ms_config *cfg,
+			       char *buf, size_t cap)
+{
+	if (!buf || cap == 0)
+		return -EINVAL;
+	if (cfg && cfg->static_wall_dir[0] != '\0' &&
+	    g_file_test(cfg->static_wall_dir, G_FILE_TEST_IS_DIR))
+		return copy_buf(buf, cap, cfg->static_wall_dir);
+	return ms_wall_static_root(buf, cap);
+}
+
+int ms_wall_scan_static_cfg(const struct ms_config *cfg,
+			    struct ms_static_wall_list *out)
+{
+	char root[MS_PATH_MAX];
+	int ret;
+
+	ret = ms_wall_static_dir_for_cfg(cfg, root, sizeof(root));
+	if (ret != 0)
+		return ret;
+	return ms_wall_scan_static_dir(root, out);
+}
+
 /* ---------- Steam VDF 解析与 Wallpaper Engine 快速自动检测 ---------- */
 
 void ms_live_wall_list_init(struct ms_live_wall_list *list)
@@ -1179,7 +1202,7 @@ static int rotate_static_once(struct ms_config *cfg, struct ms_palette *pal,
 	size_t i;
 
 	ms_static_wall_list_init(&list);
-	if (ms_wall_scan_static(&list) != 0 || list.count == 0) {
+	if (ms_wall_scan_static_cfg(cfg, &list) != 0 || list.count == 0) {
 		ms_static_wall_list_destroy(&list);
 		return -ENOENT;
 	}

@@ -51,6 +51,7 @@ struct lab_job {
 	struct ms_palette	pal;
 	struct ms_icon_analysis	info;
 	struct ms_rgb		plate;
+	struct ms_rgb		ink;
 	int			ret;
 };
 
@@ -66,8 +67,10 @@ struct icon_ui_ctx {
 	struct ms_icon_theme_info	theme;
 	struct ms_icon_sched_stats	stats;
 	GtkWidget			*stack;
+	GtkWidget			*style_btns[2];
 	GtkWidget			*size_btns[3];
 	GtkWidget			*plate_btns[4];
+	GtkWidget			*plate_row;
 	GtkWidget			*interval_dd;
 	bool				syncing_dd;
 	GtkWidget			*theme_lbl;
@@ -213,20 +216,35 @@ static gboolean on_lab_done(gpointer data)
 	load_picture_file(c->lab_orig_pic, c->lab_src, 88);
 	load_picture_file(c->lab_out_pic, c->lab_out, 88);
 	ms_rgb_to_hex(j->plate, hex, sizeof(hex));
+	if (j->cfg.icon_style == MS_ICON_STYLE_MATERIAL) {
+		char ink_hex[16];
 
-	info_txt = g_strdup_printf(
-		"检测结果：%s   |   执行策略：%s\n"
-		"圆内占比 %.0f%%  四角占比 %.0f%%  "
-		"底盘色 %s  输出 %dx%d",
-		ms_icon_shape_label(j->info.shape),
-		ms_icon_mode_label(j->info.recommended),
-		j->info.inside_ratio * 100.0,
-		j->info.corner_ratio * 100.0,
-		hex, j->cfg.icon_out_size, j->cfg.icon_out_size);
+		ms_rgb_to_hex(j->ink, ink_hex, sizeof(ink_hex));
+		info_txt = g_strdup_printf(
+			"视觉风格：Material 主题单色   |   原形态：%s\n"
+			"圆盘底色 %s  前景主色 %s  输出 %dx%d",
+			ms_icon_shape_label(j->info.shape),
+			hex, ink_hex, j->cfg.icon_out_size,
+			j->cfg.icon_out_size);
+	} else {
+		info_txt = g_strdup_printf(
+			"检测结果：%s   |   执行策略：%s\n"
+			"圆内占比 %.0f%%  四角占比 %.0f%%  "
+			"底盘色 %s  输出 %dx%d",
+			ms_icon_shape_label(j->info.shape),
+			ms_icon_mode_label(j->info.recommended),
+			j->info.inside_ratio * 100.0,
+			j->info.corner_ratio * 100.0,
+			hex, j->cfg.icon_out_size, j->cfg.icon_out_size);
+	}
 	gtk_label_set_text(GTK_LABEL(c->lab_info_lbl), info_txt);
 	gtk_label_set_text(GTK_LABEL(c->lab_path_lbl), c->lab_out);
 	g_free(info_txt);
-	notify_msg(c, "已完成单图标智能检测与 4x SSAA 圆形预览", false);
+	notify_msg(c,
+		   j->cfg.icon_style == MS_ICON_STYLE_MATERIAL ?
+		   "已完成单图标 Material 主题单色圆化预览" :
+		   "已完成单图标智能检测与 4x SSAA 圆形预览",
+		   false);
 
 out_free:
 	/* 释放守卫引用与单图标作业数据 */
@@ -271,10 +289,19 @@ static gpointer lab_worker(gpointer data)
 	g_free(fname);
 	g_free(base);
 
-	j->plate = ms_icon_pick_plate(&j->info, j->info.recommended,
-				      &j->cfg, &j->pal);
-	j->ret = ms_icon_process(j->src, j->out, j->info.recommended,
-				 j->plate, j->cfg.icon_out_size);
+	if (j->cfg.icon_style == MS_ICON_STYLE_MATERIAL) {
+		ms_icon_pick_monochrome_colors(&j->pal, &j->plate, &j->ink);
+		j->ret = ms_icon_process_styled(j->src, j->out,
+						j->info.recommended,
+						MS_ICON_STYLE_MATERIAL,
+						j->plate, j->ink,
+						j->cfg.icon_out_size);
+	} else {
+		j->plate = ms_icon_pick_plate(&j->info, j->info.recommended,
+					      &j->cfg, &j->pal);
+		j->ret = ms_icon_process(j->src, j->out, j->info.recommended,
+					 j->plate, j->cfg.icon_out_size);
+	}
 
 out_notify:
 	/* 投递结果回 GTK 主线程刷新预览图 */
@@ -453,15 +480,26 @@ static void on_row_gen_clicked(GtkButton *btn, gpointer data)
 		g_object_get_data(G_OBJECT(btn), "app-idx"));
 	struct ms_app_icon_entry *e;
 	struct ms_rgb plate;
+	struct ms_rgb ink = { 0, 0, 0 };
 	const char *src;
+	int ret;
 
 	if (idx >= c->apps.count)
 		return;
 	e = &c->apps.items[idx];
 	src = e->orig_icon_path[0] != '\0' ? e->orig_icon_path : e->icon_path;
-	plate = ms_icon_pick_plate(&e->info, e->mode, c->cfg, c->pal);
-	if (ms_icon_process(src, e->out_path, e->mode, plate,
-			    c->cfg->icon_out_size) == 0) {
+	if (c->cfg->icon_style == MS_ICON_STYLE_MATERIAL) {
+		ms_icon_pick_monochrome_colors(c->pal, &plate, &ink);
+		ret = ms_icon_process_styled(src, e->out_path, e->mode,
+					     MS_ICON_STYLE_MATERIAL,
+					     plate, ink,
+					     c->cfg->icon_out_size);
+	} else {
+		plate = ms_icon_pick_plate(&e->info, e->mode, c->cfg, c->pal);
+		ret = ms_icon_process(src, e->out_path, e->mode, plate,
+				      c->cfg->icon_out_size);
+	}
+	if (ret == 0) {
 		e->analyzed = true;
 		e->generated = true;
 		e->manual = true;
@@ -545,7 +583,9 @@ static GtkWidget *make_manager_row(struct icon_ui_ctx *c, size_t idx)
 	gtk_widget_add_css_class(row, "ms-icon-row");
 	gtk_widget_set_size_request(orig_pic, 46, 46);
 	gtk_widget_set_size_request(out_pic, 46, 46);
-	load_picture_file_cached(c, orig_pic, e->icon_path, 46);
+	load_picture_file_cached(c, orig_pic,
+				 e->orig_icon_path[0] != '\0' ?
+				 e->orig_icon_path : e->icon_path, 46);
 	if (e->generated)
 		load_picture_file_cached(c, out_pic, e->out_path, 46);
 
@@ -824,9 +864,14 @@ static void on_watch_event(const struct ms_icon_watch_event *ev, void *data)
 				       make_manager_row(c, idx));
 			++c->mgr_shown;
 		} else if (!is_new && (round_done || ev->is_priority)) {
-			if (c->tex_cache && ev->entry.out_path[0] != '\0')
-				g_hash_table_remove(c->tex_cache,
-						    ev->entry.out_path);
+			if (c->tex_cache) {
+				if (round_done)
+					g_hash_table_remove_all(c->tex_cache);
+				else if (ev->entry.out_path[0] != '\0')
+					g_hash_table_remove(
+						c->tex_cache,
+						ev->entry.out_path);
+			}
 			rebuild_manager_list(c);
 		}
 		if (ev->is_priority) {
@@ -841,6 +886,10 @@ static void on_watch_event(const struct ms_icon_watch_event *ev, void *data)
 		} else if (round_done) {
 			char msg[160];
 
+			if (c->tex_cache)
+				g_hash_table_remove_all(c->tex_cache);
+			ms_shell_ipc_send("icons");
+			ms_trim_heap();
 			snprintf(msg, sizeof(msg),
 				 MS_TR("已完成本轮 %zu 个应用查验与圆形 480×480"
 				       " 核验（每 %d 秒自动巡检）",
@@ -880,11 +929,19 @@ static void on_open_manager(GtkButton *btn, gpointer data)
 static void on_back_overview(GtkButton *btn, gpointer data)
 {
 	struct icon_ui_ctx *c = data;
+	GtkWidget *ch;
 
 	(void)btn;
 	c->mgr_open = false;
 	cancel_manager_render(c);
 	gtk_stack_set_visible_child_name(GTK_STACK(c->stack), "overview");
+	while ((ch = gtk_widget_get_first_child(c->mgr_list_box)))
+		gtk_box_remove(GTK_BOX(c->mgr_list_box), ch);
+	c->mgr_shown = 0;
+	c->mgr_dirty = true;
+	if (c->tex_cache)
+		g_hash_table_remove_all(c->tex_cache);
+	ms_trim_heap();
 }
 
 static void on_force_regen_clicked(GtkButton *btn, gpointer data)
@@ -947,6 +1004,36 @@ static void on_filter_clicked(GtkButton *btn, gpointer data)
 	c->filter = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "flt"));
 	set_active_btn(c->filter_btns, 6, c->filter);
 	rebuild_manager_list(c);
+}
+
+static void on_style_clicked(GtkButton *btn, gpointer data)
+{
+	struct icon_ui_ctx *c = data;
+	int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "val"));
+
+	if (idx < 0 || idx >= 2)
+		return;
+	c->cfg->icon_style = (enum ms_icon_style)idx;
+	set_active_btn(c->style_btns, 2, idx);
+	if (c->plate_row)
+		gtk_widget_set_sensitive(
+			c->plate_row,
+			c->cfg->icon_style == MS_ICON_STYLE_COLOR);
+	if (c->tex_cache)
+		g_hash_table_remove_all(c->tex_cache);
+	ensure_watcher_running(c);
+	if (c->watcher)
+		ms_icon_watcher_update_cfg(c->watcher, c->cfg, c->pal);
+	notify_msg(c,
+		   c->cfg->icon_style == MS_ICON_STYLE_MATERIAL ?
+		   ms_tr("已切换为 Material 主题单色圆标（随壁纸自动取色）",
+			 "Switched to Material Monochrome circular icons") :
+		   ms_tr("已切换为原色圆形图标（自动刷新中）",
+			 "Switched to original color circular icons"),
+		   true);
+	ms_shell_ipc_send("reload");
+	if (c->lab_ready)
+		start_lab_icon_async(c, c->lab_src);
 }
 
 static void on_size_clicked(GtkButton *btn, gpointer data)
@@ -1058,10 +1145,13 @@ static GtkWidget *make_seg(const char *const *labels, int cnt,
 static GtkWidget *build_overview(struct icon_ui_ctx *c)
 {
 	static const char *const sz_lbl[] = { "480×480", "256×256", "512×512" };
+	const char *st_lbl[2];
 	const char *pl_lbl[4];
 	const char *iv_lbl[5];
 	GtkWidget *scr = gtk_scrolled_window_new();
 	GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+	GtkWidget *t0 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+	GtkWidget *t0_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
 	GtkWidget *t1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 	GtkWidget *t2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 	GtkWidget *t3 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
@@ -1082,6 +1172,8 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 	GtkWidget *sample_btn = gtk_button_new_with_label(
 		ms_tr("测试示例图标", "Test Sample Icon"));
 	GtkWidget *cmp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+	GtkWidget *l0;
+	GtkWidget *l0_sub;
 	GtkWidget *l1;
 	GtkWidget *l2;
 	GtkWidget *l3;
@@ -1093,6 +1185,8 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 		"单图标实时检测与 480×480 转换预览",
 		"Single Icon Live Analysis & 480×480 Preview"));
 
+	st_lbl[0] = ms_tr("原色圆形", "Color Circle");
+	st_lbl[1] = ms_tr("Material 主题单色", "Material Mono");
 	pl_lbl[0] = ms_tr("智能对比", "Smart");
 	pl_lbl[1] = ms_tr("Material 色", "Material");
 	pl_lbl[2] = ms_tr("纯白", "White");
@@ -1112,20 +1206,41 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 	gtk_widget_add_css_class(gtitle1, "ms-group-title");
 	gtk_box_append(GTK_BOX(body), gtitle1);
 
+	l0 = gtk_label_new(ms_tr("应用图标视觉风格", "App Icon Visual Style"));
+	gtk_label_set_xalign(GTK_LABEL(l0), 0.0);
+	gtk_widget_add_css_class(l0, "ms-tile-title");
+	l0_sub = gtk_label_new(ms_tr(
+		"原色圆形保留原有色彩；Material 单色随壁纸与深浅自动取色",
+		"Color keeps original hues; Material Mono follows wallpaper"));
+	gtk_label_set_xalign(GTK_LABEL(l0_sub), 0.0);
+	gtk_widget_add_css_class(l0_sub, "ms-tile-sub");
+	gtk_widget_set_hexpand(t0_box, TRUE);
+	gtk_widget_set_valign(t0_box, GTK_ALIGN_CENTER);
+	gtk_box_append(GTK_BOX(t0_box), l0);
+	gtk_box_append(GTK_BOX(t0_box), l0_sub);
+	gtk_widget_add_css_class(t0, "ms-tile");
+	gtk_widget_add_css_class(t0, "ms-tile-top");
+	gtk_box_append(GTK_BOX(t0), t0_box);
+	gtk_box_append(GTK_BOX(t0), make_seg(st_lbl, 2, c->style_btns,
+					     G_CALLBACK(on_style_clicked),
+					     c, "val"));
+	gtk_box_append(GTK_BOX(body), t0);
+
 	l1 = gtk_label_new(ms_tr("输出分辨率（默认 480×480 超清）",
 				 "Output Resolution (480×480 HD Default)"));
 	gtk_label_set_xalign(GTK_LABEL(l1), 0.0);
 	gtk_widget_set_hexpand(l1, TRUE);
 	gtk_widget_add_css_class(l1, "ms-tile-title");
 	gtk_widget_add_css_class(t1, "ms-tile");
-	gtk_widget_add_css_class(t1, "ms-tile-top");
+	gtk_widget_add_css_class(t1, "ms-tile-mid");
 	gtk_box_append(GTK_BOX(t1), l1);
 	gtk_box_append(GTK_BOX(t1), make_seg(sz_lbl, 3, c->size_btns,
 					     G_CALLBACK(on_size_clicked),
 					     c, "val"));
 	gtk_box_append(GTK_BOX(body), t1);
 
-	l2 = gtk_label_new(ms_tr("圆形底盘配色方案", "Circular Plate Palette"));
+	l2 = gtk_label_new(ms_tr("圆形底盘配色方案（原色模式）",
+				 "Circular Plate Palette (Color Mode)"));
 	gtk_label_set_xalign(GTK_LABEL(l2), 0.0);
 	gtk_widget_set_hexpand(l2, TRUE);
 	gtk_widget_add_css_class(l2, "ms-tile-title");
@@ -1135,6 +1250,7 @@ static GtkWidget *build_overview(struct icon_ui_ctx *c)
 	gtk_box_append(GTK_BOX(t2), make_seg(pl_lbl, 4, c->plate_btns,
 					     G_CALLBACK(on_plate_clicked),
 					     c, "val"));
+	c->plate_row = t2;
 	gtk_box_append(GTK_BOX(body), t2);
 
 	l3 = gtk_label_new(ms_tr("自动刷新检查间隔（默认 30 秒）",
@@ -1359,6 +1475,11 @@ void ms_icon_ui_sync(GtkWidget *page)
 		sidx = 1;
 	else if (c->cfg->icon_out_size == 512)
 		sidx = 2;
+	set_active_btn(c->style_btns, 2, (int)c->cfg->icon_style);
+	if (c->plate_row)
+		gtk_widget_set_sensitive(
+			c->plate_row,
+			c->cfg->icon_style == MS_ICON_STYLE_COLOR);
 	set_active_btn(c->size_btns, 3, sidx);
 	set_active_btn(c->plate_btns, 4, (int)c->cfg->icon_plate);
 	for (i = 0; i < G_N_ELEMENTS(interval_presets); ++i) {

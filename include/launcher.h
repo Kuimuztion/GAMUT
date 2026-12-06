@@ -108,6 +108,18 @@ void ms_launcher_daemon_reload(struct ms_launcher_handle *h,
 			       const struct ms_palette *pal);
 
 /*
+ * ms_launcher_refresh_icons - 重新加载启动器中全部应用的圆形图标纹理
+ * @h: ms_launcher_attach 返回的句柄，可为 NULL
+ *
+ * 用于切换图标风格（原色圆形 / Material 主题单色）或壁纸换色重绘图标后，
+ * 立即刷新常驻启动器的图标缓存而无需重启壳层守护。
+ *
+ * 返回值: 无。
+ * 线程安全: 否（须在主线程调用）。
+ */
+void ms_launcher_refresh_icons(struct ms_launcher_handle *h);
+
+/*
  * ms_launcher_detach - 销毁并释放嵌入式启动器浮层全部资源
  * @h: ms_launcher_attach 返回的句柄，可为 NULL
  *

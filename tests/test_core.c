@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "bar_live.h"
 #include "config.h"
 #include "default_apps.h"
 #include "dock_model.h"
@@ -26,6 +27,7 @@
 #include "niri_ws.h"
 #include "palette.h"
 #include "panel_core.h"
+#include "pkg_core.h"
 #include "render.h"
 #include "shell_ipc.h"
 #include "shot_core.h"
@@ -269,15 +271,15 @@ static void test_render_outputs(const char *tmp_dir)
 	assert(ms_render_all_to(out_dir, &cfg, &pal) == 0);
 
 	assert(g_file_get_contents(p_style, &txt, NULL, NULL));
+	assert(strstr(txt, "@define-color ms_primary ") != NULL);
+	assert(strstr(txt, "@import url(\"colors.css\")") == NULL);
 	assert(strstr(txt, "background-color: @ms_bar_bg;") != NULL);
 	g_clear_pointer(&txt, g_free);
 
 	assert(g_file_get_contents(p_json, &txt, NULL, NULL));
-	assert(strstr(txt, "\"niri/workspaces\"") != NULL);
-	/* 默认含启动器右侧工具胶囊，且不把聚焦窗口标题放入 modules-left */
-	assert(strstr(txt, "\"modules-left\": [\"custom/launcher\", "
-			   "\"group/left-tools\", \"niri/workspaces\"]") !=
-	       NULL);
+	assert(strstr(txt, "\"custom/ws-compact\"") != NULL);
+	assert(strstr(txt, "\"group/ws-full\"") != NULL);
+	assert(strstr(txt, "\"custom/clock\"") != NULL);
 	assert(strstr(txt, "\"custom/notif\"") != NULL);
 	assert(strstr(txt, "\"custom/clipboard\"") != NULL);
 	assert(strstr(txt, "\"custom/devices\"") != NULL);
@@ -1413,47 +1415,48 @@ static void test_workspace_display_styles(const char *tmp_dir)
 				       "config.jsonc", NULL);
 	char *txt = NULL;
 
-	/* 1. 默认收缩胶囊 + Niri current-only 输出校验 */
+	/* 1. Niri 无闪实时模式下切换工作区形态，config.jsonc 保持完全不变 */
 	ms_config_defaults(&cfg);
 	assert(cfg.ws_style == MS_WS_STYLE_COMPACT);
 	cfg.ws_mode = MS_WS_NIRI;
 	ms_palette_generate(&cfg, &pal);
 	assert(ms_render_all_to(out_dir, &cfg, &pal) == 0);
 	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
-	assert(strstr(txt, "\"niri/workspaces\"") != NULL);
-	assert(strstr(txt, "\"current-only\": true") != NULL);
-	assert(strstr(txt, "\"format\": \"{index}/{total}\"") != NULL);
-	g_free(txt);
-	txt = NULL;
+	assert(strstr(txt, "\"custom/ws-compact\"") != NULL);
+	assert(strstr(txt, "\"group/ws-full\"") != NULL);
 
-	/* 2. 完整列表模式持久化与输出校验（含 Preview 完整工作区组） */
+	/* 2. 完整列表模式持久化与无闪配置恒定校验 */
 	cfg.ws_style = MS_WS_STYLE_FULL;
 	assert(ms_config_save_to(ini, &cfg) == 0);
 	assert(ms_config_load_from(ini, &loaded) == 0);
 	assert(loaded.ws_style == MS_WS_STYLE_FULL);
 	assert(ms_render_all_to(out_dir, &loaded, &pal) == 0);
-	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
-	assert(strstr(txt, "\"niri/workspaces\"") != NULL);
-	assert(strstr(txt, "\"current-only\": true") == NULL);
+	{
+		char *txt2 = NULL;
+
+		assert(g_file_get_contents(jpath, &txt2, NULL, NULL));
+		assert(strcmp(txt, txt2) == 0);
+		g_free(txt2);
+	}
 	g_free(txt);
 	txt = NULL;
 
+	/* 3. Preview 模式下仍按传统预览模块切换 */
 	loaded.ws_mode = MS_WS_PREVIEW;
 	assert(ms_render_all_to(out_dir, &loaded, &pal) == 0);
 	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
 	assert(strstr(txt, "\"group/ws-preview\"") != NULL);
 	g_free(txt);
 	txt = NULL;
-	loaded.ws_mode = MS_WS_NIRI;
 
-	/* 3. 不显示模式持久化与彻底隐藏校验 */
+	/* 4. 不显示模式持久化与 Preview 彻底隐藏校验 */
 	cfg.ws_style = MS_WS_STYLE_HIDDEN;
 	assert(ms_config_save_to(ini, &cfg) == 0);
 	assert(ms_config_load_from(ini, &loaded) == 0);
 	assert(loaded.ws_style == MS_WS_STYLE_HIDDEN);
+	loaded.ws_mode = MS_WS_PREVIEW;
 	assert(ms_render_all_to(out_dir, &loaded, &pal) == 0);
 	assert(g_file_get_contents(jpath, &txt, NULL, NULL));
-	assert(strstr(txt, "\"niri/workspaces\"") == NULL);
 	assert(strstr(txt, "\"custom/ws-compact\"") == NULL);
 	assert(strstr(txt, "\"group/ws-preview\"") == NULL);
 	g_free(txt);
@@ -2793,6 +2796,494 @@ static void test_resolution_locale_and_safety(const char *tmp_dir)
 	g_free(out_dir);
 }
 
+static void test_m3_tint_wall_dir_and_pkg_core(const char *tmp_dir)
+{
+	struct ms_config cfg;
+	struct ms_config cfg2;
+	struct ms_palette pal;
+	char *ini = g_build_filename(tmp_dir, "wall_dir.ini", NULL);
+	char *wdir = g_build_filename(tmp_dir, "custom_walls", NULL);
+	char resolved[MS_PATH_MAX];
+	double p;
+
+	/* 1. 验证绿种子色在深/浅主题下均生成同色系表面并满足 WCAG >= 4.5 */
+	ms_config_defaults(&cfg);
+	cfg.seeds[0] = (struct ms_rgb){ 46, 184, 92 };
+	cfg.theme_mode = MS_THEME_DARK;
+	assert(ms_palette_generate(&cfg, &pal) == 0);
+	assert(pal.surface.g > pal.surface.r);
+	assert(pal.surface_container.g > pal.surface_container.r);
+	assert(ms_rgb_contrast_ratio(pal.surface_container,
+				     pal.on_surface) >= 4.5);
+
+	cfg.theme_mode = MS_THEME_LIGHT;
+	assert(ms_palette_generate(&cfg, &pal) == 0);
+	assert(pal.surface.g > pal.surface.r + 12);
+	assert(pal.surface_container.g > pal.surface_container.r + 22);
+	assert(ms_rgb_contrast_ratio(pal.surface_container_high,
+				     pal.on_surface) >= 4.5);
+	assert(ms_rgb_contrast_ratio(pal.surface_container_high,
+				     pal.on_surface_variant) >= 4.5);
+
+	/* 2. 验证自定义静态壁纸目录持久化到配置文件并被扫描解析优先采用 */
+	assert(g_mkdir_with_parents(wdir, 0755) == 0);
+	snprintf(cfg.static_wall_dir, sizeof(cfg.static_wall_dir), "%s", wdir);
+	assert(ms_config_save_to(ini, &cfg) == 0);
+	assert(ms_config_load_from(ini, &cfg2) == 0);
+	assert(strcmp(cfg2.static_wall_dir, wdir) == 0);
+	assert(ms_wall_static_dir_for_cfg(&cfg2, resolved,
+					  sizeof(resolved)) == 0);
+	assert(strcmp(resolved, wdir) == 0);
+
+	/* 3. 验证跨发行版包管理器搜索解析、进度解析与名称映射 */
+	{
+		struct ms_pkg_list pl;
+		const char *dnf5_out =
+			"Importing OpenPGP key 0x1234:\n"
+			"Matched fields: name (exact)\n"
+			" nasm.x86_64\tA portable x86 assembler\n"
+			" nasm.i686\tA portable x86 assembler\n"
+			"Matched fields: name, summary\n"
+			" nasm-doc.noarch\tDocumentation for NASM\n";
+		const char *apt_out =
+			"nasm - General-purpose x86 assembler\n";
+		const char *pac_out =
+			"extra/nasm 2.16.03-1\n"
+			"    An 80x86 assembler designed for portability\n";
+		char *wb_dir = g_build_filename(tmp_dir, "wb_chk", NULL);
+		char *wb_cfg = g_build_filename(wb_dir, "waybar",
+						"config.jsonc", NULL);
+		char *wb_txt = NULL;
+		const char *cpu_p;
+		const char *qs_p;
+
+		ms_pkg_list_init(&pl);
+		ms_pkg_parse_search_output(MS_PKG_DNF5, dnf5_out, &pl);
+		assert(pl.count == 2);
+		assert(strcmp(pl.items[0].name, "nasm") == 0);
+		assert(strstr(pl.items[0].summary, "x86 assembler") != NULL);
+		assert(strcmp(pl.items[1].name, "nasm-doc") == 0);
+
+		ms_pkg_list_destroy(&pl);
+		ms_pkg_parse_search_output(MS_PKG_APT, apt_out, &pl);
+		assert(pl.count == 1 && strcmp(pl.items[0].name, "nasm") == 0);
+
+		ms_pkg_list_destroy(&pl);
+		ms_pkg_parse_search_output(MS_PKG_PACMAN, pac_out, &pl);
+		assert(pl.count == 1 && strcmp(pl.items[0].name, "nasm") == 0);
+		ms_pkg_list_destroy(&pl);
+
+		/* 若本机具备 DNF5 缓存，实机验证 nasm/bash 检索及已安装标记 */
+		if (ms_pkg_detect_backend() == MS_PKG_DNF5) {
+			bool found_nasm = false;
+			bool found_bash_inst = false;
+			size_t k;
+
+			assert(ms_pkg_search(MS_PKG_DNF5, "nasm", &pl) == 0);
+			assert(pl.count > 0);
+			for (k = 0; k < pl.count; ++k) {
+				if (strcmp(pl.items[k].name, "nasm") == 0)
+					found_nasm = true;
+			}
+			assert(found_nasm);
+			ms_pkg_list_destroy(&pl);
+
+			assert(ms_pkg_search(MS_PKG_DNF5, "bash", &pl) == 0);
+			for (k = 0; k < pl.count; ++k) {
+				if (strcmp(pl.items[k].name, "bash") == 0 &&
+				    pl.items[k].installed)
+					found_bash_inst = true;
+			}
+			assert(found_bash_inst);
+			ms_pkg_list_destroy(&pl);
+		}
+
+		/* 验证 ANSI/OSC 序列清洗及组合步进+百分比进度解析 */
+		{
+			char cleaned[128];
+
+			ms_pkg_strip_ansi(
+				"\x1b[0J nasm  25% [===]\x1b]9;4;1;25\x1b\\",
+				cleaned, sizeof(cleaned));
+			assert(strstr(cleaned, "nasm") != NULL);
+			assert(strchr(cleaned, '\x1b') == NULL);
+			p = ms_pkg_parse_progress_line(
+				"\x1b[0J[1/1] Installing nasm   45%");
+			assert(p > 0.44 && p < 0.46);
+			p = ms_pkg_parse_progress_line(
+				"[2/4] Downloading foo  50%");
+			assert(p > 0.37 && p < 0.38);
+			assert(ms_pkg_parse_progress_line("Repo ???%") < 0.0);
+		}
+
+		/* 验证顶栏 cpu/memory 不误绑 --hub，音麦左键静音/右键面板 */
+		cfg.ws_mode = MS_WS_NIRI;
+		assert(ms_render_all_to(wb_dir, &cfg, &pal) == 0);
+		assert(g_file_get_contents(wb_cfg, &wb_txt, NULL, NULL));
+		cpu_p = strstr(wb_txt, "\"custom/cpu\":");
+		qs_p = strstr(wb_txt, "\"group/qs\":");
+		assert(cpu_p != NULL && qs_p != NULL && qs_p > cpu_p);
+		{
+			char *cpu_sec = g_strndup(cpu_p, (gsize)(qs_p - cpu_p));
+
+			assert(strstr(cpu_sec, "--hub") == NULL);
+			g_free(cpu_sec);
+		}
+		assert(strstr(wb_txt,
+			      "\"reload_style_on_change\": true") != NULL);
+		assert(strstr(wb_txt,
+			      "\"on-click\": \"wpctl set-mute "
+			      "@DEFAULT_AUDIO_SINK@ toggle\"") != NULL);
+		assert(strstr(wb_txt,
+			      "\"on-click\": \"wpctl set-mute "
+			      "@DEFAULT_AUDIO_SOURCE@ toggle\"") != NULL);
+		assert(strstr(wb_txt, "\"on-click-right\":") != NULL);
+		assert(strstr(wb_txt, "--audio &") != NULL);
+
+		/* 验证切换全部无闪开关/工作区/字号/间距/形态，JSON 零变更 */
+		{
+			char *dock_p = g_build_filename(wb_dir, "waybar",
+							"dock.jsonc", NULL);
+			char *sty_p = g_build_filename(wb_dir, "waybar",
+						       "style.css", NULL);
+			char *wb_txt2 = NULL;
+			char *sty_txt = NULL;
+			char *dk_txt = NULL;
+			struct ms_config c2;
+			GString *g = g_string_new(NULL);
+
+			cfg.theme_mode = MS_THEME_DARK;
+			cfg.bar_style = MS_BAR_FULLBAR;
+			cfg.ws_style = MS_WS_STYLE_FULL;
+			cfg.icon_size = 20;
+			cfg.module_gap = 14;
+			cfg.module_flags ^= (MS_MOD_NOTIF | MS_MOD_CLIPBOARD |
+					     MS_MOD_DEVICES | MS_MOD_WINDOW |
+					     MS_MOD_MEDIA | MS_MOD_METRICS |
+					     MS_MOD_NETWORK | MS_MOD_BLUETOOTH |
+					     MS_MOD_AUDIO | MS_MOD_MIC |
+					     MS_MOD_UPDATES |
+					     MS_MOD_CLOCK_SECS);
+			cfg.dock_pos = MS_DOCK_POS_LEFT;
+			ms_palette_generate(&cfg, &pal);
+			assert(ms_render_all_to(wb_dir, &cfg, &pal) == 0);
+			assert(g_file_get_contents(wb_cfg, &wb_txt2, NULL,
+						   NULL));
+			assert(strcmp(wb_txt, wb_txt2) == 0);
+			g_free(wb_txt2);
+
+			assert(g_file_get_contents(sty_p, &sty_txt, NULL,
+						   NULL));
+			assert(strstr(sty_txt, "@define-color ms_primary ") !=
+			       NULL);
+			assert(strstr(sty_txt, "@import") == NULL);
+			g_free(sty_txt);
+
+			ms_bar_live_format_json(g, "", NULL);
+			assert(g->len == 0);
+			ms_bar_live_format_json(g, "a\"b\\c", "muted");
+			assert(strstr(g->str, "a\\\"b\\\\c") != NULL);
+			assert(strstr(g->str, "\"class\":\"muted\"") != NULL);
+			ms_bar_live_truncate_markup("C++ <vec> & 中文测试标题",
+						    14, g);
+			assert(strstr(g->str, "&lt;vec&gt;") != NULL);
+			assert(strstr(g->str, "&amp;") != NULL);
+			assert(strstr(g->str, "…") != NULL);
+			g_string_free(g, TRUE);
+
+			assert(g_file_get_contents(dock_p, &dk_txt, NULL,
+						   NULL));
+			assert(strstr(dk_txt,
+				      "\"position\": \"left\"") != NULL);
+			assert(strstr(dk_txt, "\"width\":") != NULL);
+			assert(strstr(dk_txt, "\"margin-left\": 6") != NULL);
+			g_free(dk_txt);
+
+			assert(ms_config_save_to(ini, &cfg) == 0);
+			assert(ms_config_load_from(ini, &c2) == 0);
+			assert(c2.dock_pos == MS_DOCK_POS_LEFT);
+
+			cfg.dock_pos = MS_DOCK_POS_RIGHT;
+			assert(ms_config_save_to(ini, &cfg) == 0);
+			assert(ms_config_load_from(ini, &c2) == 0);
+			assert(c2.dock_pos == MS_DOCK_POS_RIGHT);
+
+			c2.dock_pos = (enum ms_dock_pos)99;
+			ms_config_clamp(&c2);
+			assert(c2.dock_pos == MS_DOCK_POS_BOTTOM);
+
+			g_free(sty_p);
+			g_free(dock_p);
+		}
+		g_free(wb_txt);
+		g_free(wb_cfg);
+		g_free(wb_dir);
+	}
+
+	p = ms_pkg_parse_progress_line("[ 3/10] Installing foo");
+	assert(p > 0.29 && p < 0.31);
+	p = ms_pkg_parse_progress_line("(2/8) Upgrading bar");
+	assert(p > 0.24 && p < 0.26);
+	p = ms_pkg_parse_progress_line("Downloading 75% ...");
+	assert(p > 0.74 && p < 0.76);
+	assert(ms_pkg_parse_progress_line("plain log line") < 0.0);
+	assert(strcmp(ms_pkg_backend_name(MS_PKG_DNF5), "DNF5") == 0);
+	assert(strcmp(ms_pkg_backend_name(MS_PKG_PACMAN), "Pacman") == 0);
+	assert(strcmp(ms_pkg_backend_name(MS_PKG_APT), "APT") == 0);
+	assert(strcmp(ms_pkg_backend_name(MS_PKG_EMERGE),
+		      "Portage (emerge)") == 0);
+
+	g_free(wdir);
+	g_free(ini);
+}
+
+static void save_test_png(const char *path, GdkPixbuf *pb)
+{
+	assert(gdk_pixbuf_save(pb, path, "png", NULL, NULL));
+}
+
+static void test_material_monochrome_icons(const char *tmp_dir)
+{
+	char *ini = g_build_filename(tmp_dir, "icon-style.ini", NULL);
+	char *src_u = g_build_filename(tmp_dir, "uniform_circle.png", NULL);
+	char *src_b = g_build_filename(tmp_dir, "bare_logo.png", NULL);
+	char *src_f = g_build_filename(tmp_dir, "fullbleed.png", NULL);
+	char *out_u = g_build_filename(tmp_dir, "out_u.png", NULL);
+	char *out_b = g_build_filename(tmp_dir, "out_b.png", NULL);
+	char *out_f = g_build_filename(tmp_dir, "out_f.png", NULL);
+	struct ms_config cfg;
+	struct ms_config c2;
+	struct ms_palette pal_l;
+	struct ms_palette pal_d;
+	struct ms_rgb plate_l;
+	struct ms_rgb ink_l;
+	struct ms_rgb plate_d;
+	struct ms_rgb ink_d;
+	struct ms_icon_analysis info;
+	struct ms_app_icon_entry ent;
+	char sig1[32] = "";
+	char sig2[32] = "";
+	char sig3[32] = "";
+	GdkPixbuf *pb;
+	guchar *px;
+	int st;
+	int x;
+	int y;
+
+	/* 1. icon_style 配置读写与越界钳位 */
+	ms_config_defaults(&cfg);
+	assert(cfg.icon_style == MS_ICON_STYLE_COLOR);
+	cfg.icon_style = MS_ICON_STYLE_MATERIAL;
+	assert(ms_config_save_to(ini, &cfg) == 0);
+	assert(ms_config_load_from(ini, &c2) == 0);
+	assert(c2.icon_style == MS_ICON_STYLE_MATERIAL);
+	c2.icon_style = (enum ms_icon_style)99;
+	ms_config_clamp(&c2);
+	assert(c2.icon_style == MS_ICON_STYLE_COLOR);
+
+	/* 2. 浅色与深色动态单色双色派生及高对比度核验 */
+	cfg.theme_mode = MS_THEME_LIGHT;
+	cfg.seeds[0] = (struct ms_rgb){ 45, 160, 120 };
+	ms_palette_generate(&cfg, &pal_l);
+	ms_icon_pick_monochrome_colors(&pal_l, &plate_l, &ink_l);
+	assert(ms_rgb_contrast_ratio(plate_l, ink_l) >= 4.5);
+
+	cfg.theme_mode = MS_THEME_DARK;
+	ms_palette_generate(&cfg, &pal_d);
+	ms_icon_pick_monochrome_colors(&pal_d, &plate_d, &ink_d);
+	assert(ms_rgb_contrast_ratio(plate_d, ink_d) >= 4.5);
+	assert(plate_l.r != plate_d.r || plate_l.g != plate_d.g);
+
+	/* 3. 构造三类真实结构样本：单色圆盘 / 裸透明标 / 多色满幅徽章 */
+	pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 256, 256);
+	gdk_pixbuf_fill(pb, 0x00000000);
+	st = gdk_pixbuf_get_rowstride(pb);
+	px = gdk_pixbuf_get_pixels(pb);
+	for (y = 0; y < 256; ++y) {
+		for (x = 0; x < 256; ++x) {
+			double r = hypot(x - 127.5, y - 127.5);
+			guchar *p = px + y * st + x * 4;
+
+			if (r <= 118.0) {
+				bool glyph = x >= 88 && x <= 168 &&
+					     y >= 88 && y <= 168 &&
+					     !(x >= 108 && x <= 148 &&
+					       y >= 108 && y <= 148);
+
+				p[0] = glyph ? 255 : 240;
+				p[1] = glyph ? 255 : 102;
+				p[2] = glyph ? 255 : 148;
+				p[3] = 255;
+			}
+		}
+	}
+	save_test_png(src_u, pb);
+	g_object_unref(pb);
+
+	pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 256, 256);
+	gdk_pixbuf_fill(pb, 0x00000000);
+	st = gdk_pixbuf_get_rowstride(pb);
+	px = gdk_pixbuf_get_pixels(pb);
+	for (y = 40; y < 216; ++y) {
+		for (x = 40; x < 216; ++x) {
+			if ((x >= 104 && x <= 152) || (y >= 104 && y <= 152)) {
+				guchar *p = px + y * st + x * 4;
+
+				p[0] = 36;
+				p[1] = 110;
+				p[2] = 230;
+				p[3] = 255;
+			}
+		}
+	}
+	save_test_png(src_b, pb);
+	g_object_unref(pb);
+
+	pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 256, 256);
+	gdk_pixbuf_fill(pb, 0x00000000);
+	st = gdk_pixbuf_get_rowstride(pb);
+	px = gdk_pixbuf_get_pixels(pb);
+	for (y = 0; y < 256; ++y) {
+		for (x = 0; x < 256; ++x) {
+			double r = hypot(x - 127.5, y - 127.5);
+			guchar *p = px + y * st + x * 4;
+
+			if (r > 118.0)
+				continue;
+			if (r <= 40.0) {
+				p[0] = 66; p[1] = 133; p[2] = 244; p[3] = 255;
+			} else if (r <= 54.0) {
+				p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;
+			} else if (y < 128) {
+				p[0] = 234; p[1] = 67; p[2] = 53; p[3] = 255;
+			} else if (x < 128) {
+				p[0] = 52; p[1] = 168; p[2] = 83; p[3] = 255;
+			} else {
+				p[0] = 251; p[1] = 188; p[2] = 5; p[3] = 255;
+			}
+		}
+	}
+	save_test_png(src_f, pb);
+	g_object_unref(pb);
+
+	/* 4. 校验三类样本均能生成合规圆形单色 PNG，且着色符合目标双色 */
+	assert(ms_icon_process_styled(src_u, out_u, MS_ICON_MODE_PLATE_LOGO,
+				      MS_ICON_STYLE_MATERIAL,
+				      plate_l, ink_l, 256) == 0);
+	assert(ms_icon_verify_compliant(out_u, 256, &info));
+	assert(info.shape == MS_ICON_SHAPE_CIRCLE);
+	pb = gdk_pixbuf_new_from_file(out_u, NULL);
+	assert(pb != NULL);
+	st = gdk_pixbuf_get_rowstride(pb);
+	px = gdk_pixbuf_get_pixels(pb);
+	/* 圆心镂空处应为底盘色 plate_l，圆边内侧也应为 plate_l */
+	{
+		const guchar *ctr = px + 128 * st + 128 * 4;
+		const guchar *rim = px + 128 * st + 220 * 4;
+
+		assert(abs((int)ctr[0] - (int)plate_l.r) <= 4);
+		assert(abs((int)ctr[1] - (int)plate_l.g) <= 4);
+		assert(abs((int)ctr[2] - (int)plate_l.b) <= 4);
+		assert(abs((int)rim[0] - (int)plate_l.r) <= 4);
+		assert(abs((int)rim[1] - (int)plate_l.g) <= 4);
+		assert(abs((int)rim[2] - (int)plate_l.b) <= 4);
+	}
+	g_object_unref(pb);
+
+	assert(ms_icon_process_styled(src_b, out_b, MS_ICON_MODE_PLATE_LOGO,
+				      MS_ICON_STYLE_MATERIAL,
+				      plate_d, ink_d, 256) == 0);
+	assert(ms_icon_verify_compliant(out_b, 256, &info));
+	assert(info.shape == MS_ICON_SHAPE_CIRCLE);
+
+	assert(ms_icon_process_styled(src_f, out_f, MS_ICON_MODE_PLATE_LOGO,
+				      MS_ICON_STYLE_MATERIAL,
+				      plate_l, ink_l, 256) == 0);
+	assert(ms_icon_verify_compliant(out_f, 256, &info));
+	assert(info.shape == MS_ICON_SHAPE_CIRCLE);
+
+	/* 5. 校验 ms4 指纹秒跳、已应用态随壁纸重绘及切回原色还原 */
+	memset(&ent, 0, sizeof(ent));
+	snprintf(ent.desktop_id, sizeof(ent.desktop_id), "mono-test.desktop");
+	snprintf(ent.icon_path, sizeof(ent.icon_path), "%s", src_u);
+	snprintf(ent.orig_icon_path, sizeof(ent.orig_icon_path), "%s", src_u);
+	snprintf(ent.out_path, sizeof(ent.out_path), "%s", out_u);
+	unlink(out_u);
+
+	cfg.icon_out_size = 256;
+	cfg.icon_style = MS_ICON_STYLE_MATERIAL;
+	assert(ms_icon_auto_process_entry(&ent, &cfg, &pal_l, false) == 0);
+	assert(ent.check_state == MS_ICON_CHK_GENERATED);
+	assert(ms_icon_auto_process_entry(&ent, &cfg, &pal_l, false) == 0);
+	assert(ent.check_state == MS_ICON_CHK_PASSED_OUT);
+
+	/* 模拟已应用覆盖：icon_path==out_path 时切深色仍从原图重绘 */
+	snprintf(ent.icon_path, sizeof(ent.icon_path), "%s", out_u);
+	assert(ms_icon_auto_process_entry(&ent, &cfg, &pal_d, false) == 0);
+	assert(ent.check_state == MS_ICON_CHK_GENERATED);
+
+	/* 核验持久化指纹随风格与动态色板变更立即失效 */
+	assert(ms_icon_verified_compute_sig(&ent, &cfg, &pal_d,
+					    sig1, sizeof(sig1)));
+	assert(ms_icon_verified_compute_sig(&ent, &cfg, &pal_l,
+					    sig2, sizeof(sig2)));
+	assert(strcmp(sig1, sig2) != 0);
+	cfg.icon_style = MS_ICON_STYLE_COLOR;
+	assert(ms_icon_verified_compute_sig(&ent, &cfg, &pal_d,
+					    sig3, sizeof(sig3)));
+	assert(strcmp(sig1, sig3) != 0);
+
+	/* 切回原色模式时，原图已是 256x256 圆盘应还原回原色（非单色） */
+	assert(ms_icon_auto_process_entry(&ent, &cfg, &pal_l, false) == 0);
+	pb = gdk_pixbuf_new_from_file(out_u, NULL);
+	assert(pb != NULL);
+	st = gdk_pixbuf_get_rowstride(pb);
+	px = gdk_pixbuf_get_pixels(pb);
+	assert(abs((int)px[128 * st + 220 * 4 + 0] - 240) <= 6);
+	g_object_unref(pb);
+
+	/* 6. 校验纯 C libpng 快速探测、读写、缩放与 comment 文本块 */
+	{
+		char *p_fast = g_build_filename(tmp_dir, "fast_png.png", NULL);
+		GdkPixbuf *src_p = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8,
+						  64, 32);
+		GdkPixbuf *dec_p;
+		GdkPixbuf *scl_p;
+		int pw = 0;
+		int ph = 0;
+
+		gdk_pixbuf_fill(src_p, 0x336699CC);
+		assert(ms_png_save_pixbuf(src_p, p_fast, "ms4:test:1234"));
+		assert(ms_png_probe_size(p_fast, &pw, &ph));
+		assert(pw == 64 && ph == 32);
+		dec_p = ms_png_load_pixbuf(p_fast);
+		assert(dec_p != NULL);
+		assert(gdk_pixbuf_get_width(dec_p) == 64);
+		assert(gdk_pixbuf_get_height(dec_p) == 32);
+		assert(gdk_pixbuf_get_pixels(dec_p)[0] == 0x33);
+		assert(gdk_pixbuf_get_pixels(dec_p)[1] == 0x66);
+		assert(gdk_pixbuf_get_pixels(dec_p)[2] == 0x99);
+		assert(gdk_pixbuf_get_pixels(dec_p)[3] == 0xCC);
+		g_object_unref(dec_p);
+
+		scl_p = ms_png_load_scaled(p_fast, 32, 32, true);
+		assert(scl_p != NULL);
+		assert(gdk_pixbuf_get_width(scl_p) == 32);
+		assert(gdk_pixbuf_get_height(scl_p) == 16);
+		g_object_unref(scl_p);
+		g_object_unref(src_p);
+		g_free(p_fast);
+	}
+
+	g_free(out_f);
+	g_free(out_b);
+	g_free(out_u);
+	g_free(src_f);
+	g_free(src_b);
+	g_free(src_u);
+	g_free(ini);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/material-shell-test-XXXXXX";
@@ -2828,6 +3319,8 @@ int main(void)
 	test_we_particles_physics(tmp_dir);
 	test_sys_audio_net_bt_and_niri_ext(tmp_dir);
 	test_resolution_locale_and_safety(tmp_dir);
+	test_m3_tint_wall_dir_and_pkg_core(tmp_dir);
+	test_material_monochrome_icons(tmp_dir);
 	rm_tree(tmp_dir);
 	printf("ALL material-shell core tests PASSED!\n");
 	return 0;

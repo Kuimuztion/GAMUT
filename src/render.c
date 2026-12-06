@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "app_icon_svg.h"
+#include "bar_live.h"
 #include "keybinds.h"
 #include "render.h"
 #include "shell_ipc.h"
@@ -93,6 +94,39 @@ static int write_text_file(const char *path, const char *content)
 	}
 	return 0;
 }
+
+static bool file_matches_text(const char *path, const char *want)
+{
+	char *cur = NULL;
+	gsize len = 0;
+	bool eq;
+
+	if (!g_file_get_contents(path, &cur, &len, NULL))
+		return false;
+	eq = (len == strlen(want) && memcmp(cur, want, len) == 0);
+	g_free(cur);
+	return eq;
+}
+
+static int write_text_if_changed(const char *path, const char *content,
+				 bool *changed)
+{
+	if (file_matches_text(path, content)) {
+		if (changed)
+			*changed = false;
+		return 0;
+	}
+	if (write_text_file(path, content) != 0)
+		return -EIO;
+	if (changed)
+		*changed = true;
+	return 0;
+}
+
+static bool niri_kdl_dirty = true;
+static bool mako_cfg_dirty = true;
+static bool waybar_cfg_dirty;
+static bool waybar_watch_upgrade;
 
 static int join_path(char *buf, size_t cap, const char *a, const char *b)
 {
@@ -222,9 +256,12 @@ static void build_colors_css(GString *out, const struct ms_config *cfg,
 
 /* ---------- 2. 生成 Waybar style.css ---------- */
 
-static void append_css_base(GString *out, const struct ms_config *cfg)
+static void append_css_base(GString *out, const struct ms_config *cfg,
+			    const struct ms_palette *pal)
 {
-	g_string_append(out, "@import url(\"colors.css\");\n\n");
+	/* 色板直接内联至 style.css，配合原子 rename 实现单文件无闪热重载 */
+	build_colors_css(out, cfg, pal);
+	g_string_append_c(out, '\n');
 	g_string_append_printf(out,
 		"* {\n"
 		"  font-family: \"%s\", \"Noto Sans CJK SC\", sans-serif;\n"
@@ -299,6 +336,7 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 
 	g_string_append_printf(out,
 		"#workspaces,\n"
+		"#ws-full,\n"
 		"#ws-preview {\n"
 		"  background-color: @ms_chip_bg;\n"
 		"  border-radius: %dpx;\n"
@@ -306,7 +344,9 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"  margin: 0 %dpx;\n"
 		"}\n\n"
 		"#workspaces button,\n"
-		"#custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4 {\n"
+		"#custom-ws1, #custom-ws2, #custom-ws3, #custom-ws4,\n"
+		"#custom-ws5, #custom-ws6, #custom-ws7, #custom-ws8,\n"
+		"#custom-ws9, #custom-ws10, #custom-ws11, #custom-ws12 {\n"
 		"  background-color: @ms_outline_variant;\n"
 		"  color: @ms_on_surface_variant;\n"
 		"  border-radius: 999px;\n"
@@ -319,7 +359,11 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"}\n\n"
 		"#workspaces button:hover,\n"
 		"#custom-ws1:hover, #custom-ws2:hover,\n"
-		"#custom-ws3:hover, #custom-ws4:hover {\n"
+		"#custom-ws3:hover, #custom-ws4:hover,\n"
+		"#custom-ws5:hover, #custom-ws6:hover,\n"
+		"#custom-ws7:hover, #custom-ws8:hover,\n"
+		"#custom-ws9:hover, #custom-ws10:hover,\n"
+		"#custom-ws11:hover, #custom-ws12:hover {\n"
 		"  background-color: @ms_secondary_chip;\n"
 		"  color: @ms_on_secondary_container;\n"
 		"}\n\n"
@@ -327,7 +371,11 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"#workspaces button.focused,\n"
 		"#custom-ws-compact,\n"
 		"#custom-ws1.active, #custom-ws2.active,\n"
-		"#custom-ws3.active, #custom-ws4.active {\n"
+		"#custom-ws3.active, #custom-ws4.active,\n"
+		"#custom-ws5.active, #custom-ws6.active,\n"
+		"#custom-ws7.active, #custom-ws8.active,\n"
+		"#custom-ws9.active, #custom-ws10.active,\n"
+		"#custom-ws11.active, #custom-ws12.active {\n"
 		"  background-color: @ms_primary;\n"
 		"  color: @ms_on_primary;\n"
 		"  border-radius: 999px;\n"
@@ -339,7 +387,13 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"#custom-ws-compact {\n"
 		"  margin: 0 %dpx;\n"
 		"}\n\n"
-		"#workspaces button.empty {\n"
+		"#workspaces button.empty,\n"
+		"#custom-ws1.empty, #custom-ws2.empty,\n"
+		"#custom-ws3.empty, #custom-ws4.empty,\n"
+		"#custom-ws5.empty, #custom-ws6.empty,\n"
+		"#custom-ws7.empty, #custom-ws8.empty,\n"
+		"#custom-ws9.empty, #custom-ws10.empty,\n"
+		"#custom-ws11.empty, #custom-ws12.empty {\n"
 		"  opacity: 0.72;\n"
 		"}\n\n"
 		"#workspaces button.urgent {\n"
@@ -347,6 +401,15 @@ static void append_css_workspaces(GString *out, const struct ms_config *cfg)
 		"  color: @ms_on_error;\n"
 		"}\n\n",
 		cfg->chip_radius, ws_pad, half_gap, half_gap);
+	if (cfg->ws_style != MS_WS_STYLE_FULL) {
+		g_string_append(out,
+			"#ws-full {\n"
+			"  background-color: transparent;\n"
+			"  padding: 0;\n"
+			"  margin: 0;\n"
+			"  border: none;\n"
+			"}\n\n");
+	}
 }
 
 static void append_css_modules(GString *out, const struct ms_config *cfg)
@@ -382,6 +445,7 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  background-color: @ms_chip_hover;\n"
 		"}\n\n"
 		"#window,\n"
+		"#custom-window,\n"
 		"#custom-preview-win {\n"
 		"  background-color: transparent;\n"
 		"  color: @ms_on_surface;\n"
@@ -389,7 +453,8 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  margin: 0 %dpx;\n"
 		"  font-weight: 500;\n"
 		"}\n\n"
-		"#clock {\n"
+		"#clock,\n"
+		"#custom-clock {\n"
 		"  background-color: %s;\n"
 		"  color: %s;\n"
 		"  border-radius: %dpx;\n"
@@ -399,7 +464,8 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  font-feature-settings: \"tnum\";\n"
 		"  transition: all 180ms ease;\n"
 		"}\n"
-		"#clock:hover {\n"
+		"#clock:hover,\n"
+		"#custom-clock:hover {\n"
 		"  background-color: @ms_primary;\n"
 		"  color: @ms_on_primary;\n"
 		"}\n\n",
@@ -407,7 +473,8 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		clock_fg, cfg->chip_radius, px + 2, half_gap);
 
 	g_string_append_printf(out,
-		"#mpris {\n"
+		"#mpris,\n"
+		"#custom-media {\n"
 		"  background-color: @ms_tertiary_chip;\n"
 		"  color: @ms_on_tertiary_container;\n"
 		"  border-radius: %dpx;\n"
@@ -416,7 +483,8 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  font-weight: 600;\n"
 		"  transition: all 180ms ease;\n"
 		"}\n"
-		"#mpris:hover {\n"
+		"#mpris:hover,\n"
+		"#custom-media:hover {\n"
 		"  background-color: @ms_tertiary;\n"
 		"  color: @ms_on_tertiary;\n"
 		"}\n\n"
@@ -443,7 +511,10 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  background-color: @ms_primary_chip;\n"
 		"  color: @ms_on_primary_container;\n"
 		"}\n\n"
-		"#cpu, #memory, #network, #pulseaudio, #battery {\n"
+		"#cpu, #memory, #network, #pulseaudio, #battery,\n"
+		"#custom-cpu, #custom-memory, #custom-network,\n"
+		"#custom-audio, #custom-mic,\n"
+		"#custom-bluetooth, #custom-updates {\n"
 		"  background-color: transparent;\n"
 		"  color: @ms_on_surface;\n"
 		"  border-radius: %dpx;\n"
@@ -453,12 +524,19 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		"  transition: all 160ms ease;\n"
 		"}\n"
 		"#cpu:hover, #memory:hover,\n"
-		"#network:hover, #pulseaudio:hover {\n"
+		"#network:hover, #pulseaudio:hover,\n"
+		"#custom-cpu:hover, #custom-memory:hover,\n"
+		"#custom-network:hover, #custom-audio:hover,\n"
+		"#custom-mic:hover,\n"
+		"#custom-bluetooth:hover, #custom-updates:hover {\n"
 		"  background-color: @ms_chip_hover;\n"
 		"}\n"
 		"#network.disconnected,\n"
+		"#custom-network.disconnected,\n"
 		"#pulseaudio.muted,\n"
-		"#pulseaudio.mic.source-muted {\n"
+		"#custom-audio.muted,\n"
+		"#pulseaudio.mic.source-muted,\n"
+		"#custom-mic.source-muted {\n"
 		"  background-color: @ms_error_container;\n"
 		"  color: @ms_on_error_container;\n"
 		"}\n\n"
@@ -496,11 +574,35 @@ static void append_css_modules(GString *out, const struct ms_config *cfg)
 		px - 3 > 4 ? px - 3 : 4,
 		cfg->chip_radius, px - 2 > 6 ? px - 2 : 6, half_gap,
 		half_gap);
+
+	/* 当某分组内所有模块均关闭时，原地零宽隐身外层胶囊避免留空壳 */
+	if (!(cfg->module_flags &
+	      (MS_MOD_NOTIF | MS_MOD_CLIPBOARD | MS_MOD_DEVICES)))
+		g_string_append(out,
+			"#left-tools {\n"
+			"  background-color: transparent;\n"
+			"  padding: 0; margin: 0; border: none;\n"
+			"}\n");
+	if (!(cfg->module_flags & MS_MOD_METRICS))
+		g_string_append(out,
+			"#metrics {\n"
+			"  background-color: transparent;\n"
+			"  padding: 0; margin: 0; border: none;\n"
+			"}\n");
+	if (!(cfg->module_flags &
+	      (MS_MOD_NETWORK | MS_MOD_BLUETOOTH | MS_MOD_UPDATES |
+	       MS_MOD_AUDIO | MS_MOD_MIC)))
+		g_string_append(out,
+			"#qs {\n"
+			"  background-color: transparent;\n"
+			"  padding: 0; margin: 0; border: none;\n"
+			"}\n");
 }
 
-static void build_style_css(GString *out, const struct ms_config *cfg)
+static void build_style_css(GString *out, const struct ms_config *cfg,
+			    const struct ms_palette *pal)
 {
-	append_css_base(out, cfg);
+	append_css_base(out, cfg, pal);
 	append_css_bar_shell(out, cfg);
 	append_css_workspaces(out, cfg);
 	append_css_modules(out, cfg);
@@ -743,6 +845,8 @@ static void append_json_right_modules(GString *out,
 	GString *i_mute = g_string_new(NULL);
 	GString *i_mic = g_string_new(NULL);
 	GString *i_moff = g_string_new(NULL);
+	GString *i_bt = g_string_new(NULL);
+	GString *i_upd = g_string_new(NULL);
 	GString *i_pal = g_string_new(NULL);
 	bool first = true;
 
@@ -756,6 +860,8 @@ static void append_json_right_modules(GString *out,
 	json_icon(i_mute, "volume_off", cfg->icon_size - 1);
 	json_icon(i_mic, "mic", cfg->icon_size - 1);
 	json_icon(i_moff, "mic_off", cfg->icon_size - 1);
+	json_icon(i_bt, "bluetooth", cfg->icon_size - 1);
+	json_icon(i_upd, "system_update_alt", cfg->icon_size - 1);
 	json_icon(i_pal, "palette", cfg->icon_size);
 
 	g_string_append_printf(out,
@@ -787,10 +893,14 @@ static void append_json_right_modules(GString *out,
 		"    \"modules\": [");
 	if (cfg->module_flags & MS_MOD_NETWORK)
 		append_mod_list_item(out, &first, "network");
+	if (cfg->module_flags & MS_MOD_BLUETOOTH)
+		append_mod_list_item(out, &first, "custom/bluetooth");
 	if (cfg->module_flags & MS_MOD_AUDIO)
 		append_mod_list_item(out, &first, "pulseaudio");
 	if (cfg->module_flags & MS_MOD_MIC)
 		append_mod_list_item(out, &first, "pulseaudio#mic");
+	if (cfg->module_flags & MS_MOD_UPDATES)
+		append_mod_list_item(out, &first, "custom/updates");
 	g_string_append(out, "]\n  },\n");
 
 	g_string_append_printf(out,
@@ -798,7 +908,18 @@ static void append_json_right_modules(GString *out,
 		"    \"format-wifi\": \"%s {signalStrength}%%\",\n"
 		"    \"format-ethernet\": \"%s 有线\",\n"
 		"    \"format-disconnected\": \"%s 离线\",\n"
-		"    \"tooltip\": false\n"
+		"    \"tooltip\": false,\n"
+		"    \"on-click\": \"'%s' --network &\"\n"
+		"  },\n"
+		"  \"custom/bluetooth\": {\n"
+		"    \"format\": \"%s\",\n"
+		"    \"tooltip\": false,\n"
+		"    \"on-click\": \"'%s' --bluetooth &\"\n"
+		"  },\n"
+		"  \"custom/updates\": {\n"
+		"    \"format\": \"%s\",\n"
+		"    \"tooltip\": false,\n"
+		"    \"on-click\": \"'%s' --hub &\"\n"
 		"  },\n"
 		"  \"pulseaudio\": {\n"
 		"    \"format\": \"%s {volume}%%\",\n"
@@ -807,7 +928,7 @@ static void append_json_right_modules(GString *out,
 		"    \"tooltip\": false,\n"
 		"    \"on-click\": "
 		"\"wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle\",\n"
-		"    \"on-click-right\": \"pavucontrol &\"\n"
+		"    \"on-click-right\": \"'%s' --audio &\"\n"
 		"  },\n"
 		"  \"pulseaudio#mic\": {\n"
 		"    \"format\": \"{format_source}\",\n"
@@ -816,6 +937,7 @@ static void append_json_right_modules(GString *out,
 		"    \"tooltip\": false,\n"
 		"    \"on-click\": "
 		"\"wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle\",\n"
+		"    \"on-click-right\": \"'%s' --audio &\",\n"
 		"    \"on-scroll-up\": "
 		"\"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 5%%+\",\n"
 		"    \"on-scroll-down\": "
@@ -832,8 +954,10 @@ static void append_json_right_modules(GString *out,
 		"    \"on-click\": \"'%s' &\",\n"
 		"    \"on-click-right\": \"'%s' --toggle-theme --apply\"\n"
 		"  }\n",
-		i_wifi->str, i_eth->str, i_off->str,
-		i_vol->str, i_mute->str, i_mic->str, i_moff->str,
+		i_wifi->str, i_eth->str, i_off->str, bin_path,
+		i_bt->str, bin_path, i_upd->str, bin_path,
+		i_vol->str, i_mute->str, bin_path,
+		i_mic->str, i_moff->str, bin_path,
 		cfg->icon_size, i_pal->str, bin_path, bin_path);
 
 	g_string_free(i_music, TRUE);
@@ -846,12 +970,243 @@ static void append_json_right_modules(GString *out,
 	g_string_free(i_mute, TRUE);
 	g_string_free(i_mic, TRUE);
 	g_string_free(i_moff, TRUE);
+	g_string_free(i_bt, TRUE);
+	g_string_free(i_upd, TRUE);
 	g_string_free(i_pal, TRUE);
 }
 
 static void resolve_self_binary(char *buf, size_t cap)
 {
 	ms_self_exe_path(buf, cap, true);
+}
+
+static void append_live_slot_mod(GString *out, const char *mod_name,
+				 const char *bar_dir, const char *slot_name,
+				 int sig, const char *extra_json, bool comma)
+{
+	g_string_append_printf(out,
+		"  \"%s\": {\n"
+		"    \"exec\": \"cat '%s/%s' 2>/dev/null || true\",\n"
+		"    \"return-type\": \"json\",\n"
+		"    \"interval\": \"once\",\n"
+		"    \"signal\": %d,\n"
+		"    \"hide-empty-text\": true,\n"
+		"    \"exec-on-event\": false,\n"
+		"    \"tooltip\": false%s\n"
+		"  }%s\n",
+		mod_name, bar_dir, slot_name, sig,
+		extra_json ? extra_json : "", comma ? "," : "");
+}
+
+/*
+ * build_niri_live_config_jsonc - 生成 Niri 专用的常量无闪 Waybar 配置
+ *
+ * 除 tray 外全部功能模块均接入 bar_live tmpfs 槽位与 SIGRTMIN+10..16 实时
+ * 信号，切换模块开关、工作区形态、秒数显示、图标字号或模块间距时本文件保持
+ * 字节完全一致，彻底杜绝 Waybar 收到 SIGUSR2 重建窗口引发的闪烁。
+ */
+static void build_niri_live_config_jsonc(GString *out,
+					 const struct ms_config *cfg,
+					 const char *bin_path)
+{
+	char bar_dir[MS_PATH_MAX];
+	GString *extra = g_string_new(NULL);
+	int i;
+
+	if (ms_bar_live_dir(bar_dir, sizeof(bar_dir)) != 0)
+		snprintf(bar_dir, sizeof(bar_dir), "/tmp");
+
+	g_string_append_printf(out,
+		"{\n"
+		"  \"layer\": \"top\",\n"
+		"  \"position\": \"top\",\n"
+		"  \"reload_style_on_change\": true,\n"
+		"  \"height\": %d,\n"
+		"  \"margin-top\": %d,\n"
+		"  \"margin-left\": %d,\n"
+		"  \"margin-right\": %d,\n"
+		"  \"spacing\": 0,\n"
+		"  \"modules-left\": [\"custom/launcher\", "
+		"\"group/left-tools\", \"custom/ws-compact\", "
+		"\"group/ws-full\", \"custom/window\"],\n"
+		"  \"modules-center\": [\"custom/clock\"],\n"
+		"  \"modules-right\": [\"custom/media\", \"group/metrics\", "
+		"\"group/qs\", %s\"custom/material-shell\"],\n",
+		cfg->bar_height, cfg->margin_top,
+		cfg->margin_side, cfg->margin_side,
+		(cfg->module_flags & MS_MOD_TRAY) ? "\"tray\", " : "");
+
+	g_string_append_printf(out,
+		"  \"custom/launcher\": {\n"
+		"    \"format\": \" \",\n"
+		"    \"tooltip\": false,\n"
+		"    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME/.cache}"
+		"/material-shell/shell-daemon.pid\\\"; "
+		"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+		"2>/dev/null && kill -USR1 \\\"$p\\\" || "
+		"'%s' --launcher\"\n"
+		"  },\n"
+		"  \"group/left-tools\": {\n"
+		"    \"orientation\": \"horizontal\",\n"
+		"    \"modules\": [\"custom/notif\", \"custom/clipboard\", "
+		"\"custom/devices\"]\n"
+		"  },\n",
+		bin_path);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME/.cache}"
+		"/material-shell/shell-daemon.pid\\\"; "
+		"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+		"2>/dev/null && kill -RTMIN+1 \\\"$p\\\" 2>/dev/null || "
+		"'%s' --notifications\"", bin_path);
+	append_live_slot_mod(out, "custom/notif", bar_dir, "notif",
+			     MS_BAR_SIG_STATIC, extra->str, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME/.cache}"
+		"/material-shell/shell-daemon.pid\\\"; "
+		"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+		"2>/dev/null && kill -RTMIN+2 \\\"$p\\\" 2>/dev/null || "
+		"'%s' --clipboard\"", bin_path);
+	append_live_slot_mod(out, "custom/clipboard", bar_dir, "clipboard",
+			     MS_BAR_SIG_STATIC, extra->str, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME/.cache}"
+		"/material-shell/shell-daemon.pid\\\"; "
+		"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+		"2>/dev/null && kill -RTMIN+3 \\\"$p\\\" 2>/dev/null || "
+		"'%s' --devices\"", bin_path);
+	append_live_slot_mod(out, "custom/devices", bar_dir, "devices",
+			     MS_BAR_SIG_STATIC, extra->str, true);
+
+	append_live_slot_mod(out, "custom/ws-compact", bar_dir, "ws-compact",
+			     MS_BAR_SIG_NIRI,
+			     ",\n    \"on-click\": "
+			     "\"niri msg action toggle-overview\",\n"
+			     "    \"on-scroll-up\": "
+			     "\"niri msg action focus-workspace-up\",\n"
+			     "    \"on-scroll-down\": "
+			     "\"niri msg action focus-workspace-down\"",
+			     true);
+
+	g_string_append(out,
+		"  \"group/ws-full\": {\n"
+		"    \"orientation\": \"horizontal\",\n"
+		"    \"modules\": [\n"
+		"      \"custom/ws1\", \"custom/ws2\", "
+		"\"custom/ws3\", \"custom/ws4\",\n"
+		"      \"custom/ws5\", \"custom/ws6\", "
+		"\"custom/ws7\", \"custom/ws8\",\n"
+		"      \"custom/ws9\", \"custom/ws10\", "
+		"\"custom/ws11\", \"custom/ws12\"\n"
+		"    ]\n"
+		"  },\n");
+	for (i = 1; i <= MS_BAR_MAX_WS_SLOTS; ++i) {
+		char mname[24];
+		char sname[16];
+
+		snprintf(mname, sizeof(mname), "custom/ws%d", i);
+		snprintf(sname, sizeof(sname), "ws-%d", i);
+		g_string_printf(extra,
+			",\n    \"on-click\": "
+			"\"niri msg action focus-workspace %d\"", i);
+		append_live_slot_mod(out, mname, bar_dir, sname,
+				     MS_BAR_SIG_NIRI, extra->str, true);
+	}
+
+	append_live_slot_mod(out, "custom/window", bar_dir, "window",
+			     MS_BAR_SIG_NIRI, NULL, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"f=\\\"${XDG_CACHE_HOME:-$HOME/.cache}"
+		"/material-shell/shell-daemon.pid\\\"; "
+		"[ -r \\\"$f\\\" ] && read p < \\\"$f\\\" && "
+		"grep -qa -- --shell-daemon \\\"/proc/$p/cmdline\\\" "
+		"2>/dev/null && kill -HUP \\\"$p\\\" || "
+		"'%s' --calendar\"", bin_path);
+	append_live_slot_mod(out, "custom/clock", bar_dir, "clock",
+			     MS_BAR_SIG_CLOCK, extra->str, true);
+
+	append_live_slot_mod(out, "custom/media", bar_dir, "media",
+			     MS_BAR_SIG_MEDIA,
+			     ",\n    \"on-click\": \"playerctl play-pause\"",
+			     true);
+
+	g_string_append(out,
+		"  \"group/metrics\": {\n"
+		"    \"orientation\": \"horizontal\",\n"
+		"    \"modules\": [\"custom/cpu\", \"custom/memory\"]\n"
+		"  },\n");
+	append_live_slot_mod(out, "custom/cpu", bar_dir, "cpu",
+			     MS_BAR_SIG_METRICS, NULL, true);
+	append_live_slot_mod(out, "custom/memory", bar_dir, "memory",
+			     MS_BAR_SIG_METRICS, NULL, true);
+
+	g_string_append(out,
+		"  \"group/qs\": {\n"
+		"    \"orientation\": \"horizontal\",\n"
+		"    \"modules\": [\"custom/network\", \"custom/bluetooth\", "
+		"\"custom/audio\", \"custom/mic\", \"custom/updates\"]\n"
+		"  },\n");
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"'%s' --network &\"", bin_path);
+	append_live_slot_mod(out, "custom/network", bar_dir, "network",
+			     MS_BAR_SIG_NET, extra->str, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"'%s' --bluetooth &\"", bin_path);
+	append_live_slot_mod(out, "custom/bluetooth", bar_dir, "bluetooth",
+			     MS_BAR_SIG_STATIC, extra->str, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": "
+		"\"wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle\",\n"
+		"    \"on-click-right\": \"'%s' --audio &\",\n"
+		"    \"on-scroll-up\": "
+		"\"wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%%+\",\n"
+		"    \"on-scroll-down\": "
+		"\"wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%%-\"", bin_path);
+	append_live_slot_mod(out, "custom/audio", bar_dir, "audio",
+			     MS_BAR_SIG_AUDIO, extra->str, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": "
+		"\"wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle\",\n"
+		"    \"on-click-right\": \"'%s' --audio &\",\n"
+		"    \"on-scroll-up\": "
+		"\"wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SOURCE@ 5%%+\",\n"
+		"    \"on-scroll-down\": "
+		"\"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 5%%-\"", bin_path);
+	append_live_slot_mod(out, "custom/mic", bar_dir, "mic",
+			     MS_BAR_SIG_AUDIO, extra->str, true);
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"'%s' --hub &\"", bin_path);
+	append_live_slot_mod(out, "custom/updates", bar_dir, "updates",
+			     MS_BAR_SIG_STATIC, extra->str, true);
+
+	g_string_append(out,
+		"  \"tray\": {\n"
+		"    \"icon-size\": 16,\n"
+		"    \"spacing\": 8,\n"
+		"    \"tooltip\": false\n"
+		"  },\n");
+
+	g_string_printf(extra,
+		",\n    \"on-click\": \"'%s' &\",\n"
+		"    \"on-click-right\": \"'%s' --toggle-theme --apply\"",
+		bin_path, bin_path);
+	append_live_slot_mod(out, "custom/material-shell", bar_dir,
+			     "material-shell", MS_BAR_SIG_STATIC, extra->str,
+			     false);
+	g_string_append(out, "}\n");
+	g_string_free(extra, TRUE);
 }
 
 static void build_config_jsonc(GString *out, const struct ms_config *cfg)
@@ -862,13 +1217,19 @@ static void build_config_jsonc(GString *out, const struct ms_config *cfg)
 	char bin_path[MS_PATH_MAX];
 
 	resolve_self_binary(bin_path, sizeof(bin_path));
+	if (use_niri) {
+		build_niri_live_config_jsonc(out, cfg, bin_path);
+		return;
+	}
 	has_qs = (cfg->module_flags &
-		  (MS_MOD_NETWORK | MS_MOD_AUDIO | MS_MOD_MIC)) != 0;
+		  (MS_MOD_NETWORK | MS_MOD_BLUETOOTH | MS_MOD_UPDATES |
+		   MS_MOD_AUDIO | MS_MOD_MIC)) != 0;
 
 	g_string_append_printf(out,
 		"{\n"
 		"  \"layer\": \"top\",\n"
 		"  \"position\": \"top\",\n"
+		"  \"reload_style_on_change\": true,\n"
 		"  \"height\": %d,\n"
 		"  \"margin-top\": %d,\n"
 		"  \"margin-left\": %d,\n"
@@ -987,21 +1348,34 @@ static void build_dock_css(GString *out, const struct ms_config *cfg)
 
 static void build_dock_jsonc(GString *out, const struct ms_config *cfg)
 {
+	const char *pos_str = "bottom";
+	const char *dim_key = "height";
+	const char *margin_key = "margin-bottom";
 	int isz = cfg->dock_height - 18;
 
+	if (cfg->dock_pos == MS_DOCK_POS_LEFT) {
+		pos_str = "left";
+		dim_key = "width";
+		margin_key = "margin-left";
+	} else if (cfg->dock_pos == MS_DOCK_POS_RIGHT) {
+		pos_str = "right";
+		dim_key = "width";
+		margin_key = "margin-right";
+	}
 	if (isz < 20)
 		isz = 20;
 	if (isz > 56)
 		isz = 56;
-	/* 始终使用真实已打开窗口 wlr/taskbar（纯圆形图标 + 底部运行圆点） */
+	/* 始终使用真实已打开窗口 wlr/taskbar（兼容底/左/右三向停靠） */
 	g_string_append_printf(out,
 		"{\n"
 		"  \"name\": \"waybar-dock\",\n"
 		"  \"layer\": \"top\",\n"
-		"  \"position\": \"bottom\",\n"
+		"  \"position\": \"%s\",\n"
+		"  \"reload_style_on_change\": true,\n"
 		"  \"exclusive\": true,\n"
-		"  \"height\": %d,\n"
-		"  \"margin-bottom\": 6,\n"
+		"  \"%s\": %d,\n"
+		"  \"%s\": 6,\n"
 		"  \"modules-center\": [\"wlr/taskbar\"],\n"
 		"  \"wlr/taskbar\": {\n"
 		"    \"format\": \"{icon}\",\n"
@@ -1013,7 +1387,7 @@ static void build_dock_jsonc(GString *out, const struct ms_config *cfg)
 		"    \"on-click-middle\": \"minimize\"\n"
 		"  }\n"
 		"}\n",
-		cfg->dock_height, isz);
+		pos_str, dim_key, cfg->dock_height, margin_key, isz);
 }
 
 static void build_mako_config(GString *out, const struct ms_config *cfg,
@@ -1244,16 +1618,19 @@ static void build_niri_kdl(GString *out, const struct ms_config *cfg,
 		f_no, f_sa);
 }
 
-int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
-		     const struct ms_palette *pal)
+static int render_all_to_ex(const char *base_dir, const struct ms_config *cfg,
+			    const struct ms_palette *pal,
+			    bool track_live_waybar)
 {
 	char path[MS_PATH_MAX];
 	GString *buf;
+	bool changed = false;
 	int ret;
 
 	if (!base_dir || !cfg || !pal)
 		return -EINVAL;
 
+	ms_bar_live_sync_static(cfg, false);
 	buf = g_string_new(NULL);
 
 	build_colors_css(buf, cfg, pal);
@@ -1261,18 +1638,19 @@ int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
 	if (ret != 0)
 		/* 路径拼接溢出，清理缓冲区后退出 */
 		goto out_free;
-	ret = write_text_file(path, buf->str);
+	ret = write_text_if_changed(path, buf->str, NULL);
 	if (ret != 0)
 		/* 写入 colors.css 失败，退出 */
 		goto out_free;
 
+	/* style.css 内联完整色板，经原子 rename 单次无闪通知 Waybar */
 	g_string_truncate(buf, 0);
-	build_style_css(buf, cfg);
+	build_style_css(buf, cfg, pal);
 	ret = join_path(path, sizeof(path), base_dir, "waybar/style.css");
 	if (ret != 0)
 		/* 路径拼接溢出，退出 */
 		goto out_free;
-	ret = write_text_file(path, buf->str);
+	ret = write_text_if_changed(path, buf->str, NULL);
 	if (ret != 0)
 		/* 写入 style.css 失败，退出 */
 		goto out_free;
@@ -1283,21 +1661,35 @@ int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
 	if (ret != 0)
 		/* 路径拼接溢出，退出 */
 		goto out_free;
-	ret = write_text_file(path, buf->str);
+	if (track_live_waybar) {
+		char *old_cfg = NULL;
+
+		if (g_file_get_contents(path, &old_cfg, NULL, NULL)) {
+			if (!strstr(old_cfg, "reload_style_on_change") ||
+			    (ms_render_use_niri_modules(cfg) &&
+			     (!strstr(old_cfg, "\"custom/clock\"") ||
+			      !strstr(old_cfg, "\"custom/ws12\""))))
+				waybar_watch_upgrade = true;
+			g_free(old_cfg);
+		}
+	}
+	ret = write_text_if_changed(path, buf->str, &changed);
 	if (ret != 0)
 		/* 写入 config.jsonc 失败，退出 */
 		goto out_free;
+	if (track_live_waybar && changed)
+		waybar_cfg_dirty = true;
 
 	ret = join_path(path, sizeof(path), base_dir, "waybar/google-logo.svg");
 	if (ret != 0)
 		/* 路径拼接溢出，退出 */
 		goto out_free;
-	ret = write_text_file(path, google_logo_svg);
+	ret = write_text_if_changed(path, google_logo_svg, NULL);
 	if (ret != 0)
 		/* 写入 google-logo.svg 失败，退出 */
 		goto out_free;
 
-	/* 底部任务栏 Waybar Dock（按 MS_MOD_BOTTOM_DOCK 决定生成或移除） */
+	/* Waybar Dock 回退配置（按 MS_MOD_BOTTOM_DOCK 决定生成或移除） */
 	ret = join_path(path, sizeof(path), base_dir, "waybar/dock.jsonc");
 	if (ret != 0)
 		/* 路径拼接溢出，退出 */
@@ -1305,7 +1697,7 @@ int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
 	if (cfg->module_flags & MS_MOD_BOTTOM_DOCK) {
 		g_string_truncate(buf, 0);
 		build_dock_jsonc(buf, cfg);
-		ret = write_text_file(path, buf->str);
+		ret = write_text_if_changed(path, buf->str, NULL);
 		if (ret != 0)
 			/* 写入 dock.jsonc 失败，退出 */
 			goto out_free;
@@ -1316,7 +1708,7 @@ int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
 		if (ret != 0)
 			/* 路径拼接溢出，退出 */
 			goto out_free;
-		ret = write_text_file(path, buf->str);
+		ret = write_text_if_changed(path, buf->str, NULL);
 		if (ret != 0)
 			/* 写入 dock.css 失败，退出 */
 			goto out_free;
@@ -1331,10 +1723,12 @@ int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
 	if (ret != 0)
 		/* 路径拼接溢出，退出 */
 		goto out_free;
-	ret = write_text_file(path, buf->str);
+	ret = write_text_if_changed(path, buf->str, &changed);
 	if (ret != 0)
 		/* 写入 material-shell.kdl 失败，退出 */
 		goto out_free;
+	if (changed)
+		niri_kdl_dirty = true;
 
 	g_string_truncate(buf, 0);
 	build_mako_config(buf, cfg, pal);
@@ -1342,12 +1736,20 @@ int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
 	if (ret != 0)
 		/* 路径拼接溢出，退出 */
 		goto out_free;
-	ret = write_text_file(path, buf->str);
+	ret = write_text_if_changed(path, buf->str, &changed);
+	if (ret == 0 && changed)
+		mako_cfg_dirty = true;
 
 out_free:
 	/* 释放用于拼装配置文本的 GString 缓冲区 */
 	g_string_free(buf, TRUE);
 	return ret;
+}
+
+int ms_render_all_to(const char *base_dir, const struct ms_config *cfg,
+		     const struct ms_palette *pal)
+{
+	return render_all_to_ex(base_dir, cfg, pal, !ms_is_niri_session());
 }
 
 int ms_render_apply(const struct ms_config *cfg, const struct ms_palette *pal)
@@ -1364,19 +1766,6 @@ int ms_render_apply(const struct ms_config *cfg, const struct ms_palette *pal)
 const char *ms_render_app_icon_svg(void)
 {
 	return (const char *)ms_app_icon_svg_bytes;
-}
-
-static bool file_matches_text(const char *path, const char *want)
-{
-	char *cur = NULL;
-	gsize len = 0;
-	bool eq;
-
-	if (!g_file_get_contents(path, &cur, &len, NULL))
-		return false;
-	eq = (len == strlen(want) && memcmp(cur, want, len) == 0);
-	g_free(cur);
-	return eq;
 }
 
 int ms_render_ensure_self_icon(void)
@@ -1464,11 +1853,11 @@ int ms_render_deploy_user(const struct ms_config *cfg,
 
 	ms_render_ensure_self_icon();
 
-	/* 部署到 ~/.config/waybar 始终面向真实 Niri，强制启用原生 niri 模块 */
+	/* 部署到 ~/.config/waybar 始终面向真实 Niri，强制启用无闪实时模块 */
 	niri_copy = *cfg;
 	niri_copy.ws_mode = MS_WS_NIRI;
 
-	ret = ms_render_all_to(xdg_cfg, &niri_copy, pal);
+	ret = render_all_to_ex(xdg_cfg, &niri_copy, pal, true);
 	if (ret != 0)
 		return ret;
 	/* 同步系统全局浅色/深色（GNOME Portal / GTK3&4 / KDE） */
@@ -2072,48 +2461,65 @@ out_free_bin:
 }
 
 /*
- * ms_bar_reload - 统一触发壳层浮层、Gamma、Niri、Mako 与 Waybar 热重载
+ * ms_bar_reload - 统一触发壳层浮层、Gamma、Niri、Mako 与 Waybar 无闪热重载
  *
- * 优先走轻量热更新信号（IPC reload / SIGUSR2 / niri load-config-file），
- * 仅在修改高度或模块布局（need_restart=true）时才优雅重启 Waybar 进程。
+ * 仅配色/CSS/形态变更（need_restart=false）时绝不向 Waybar 发送 SIGUSR2，
+ * 由 config.jsonc 的 reload_style_on_change=true 监听原地 CSS 写入实现
+ * 零闪烁原地重绘；仅在模块增删/高度/边距等结构变动时才以 SIGUSR2 快速
+ * 重载 config.jsonc，避免 SIGTERM 冷重启导致的顶栏短暂消失。
  */
 int ms_bar_reload(bool need_restart)
 {
 	pid_t top_pid = read_named_pid("waybar.pid");
 	pid_t dock_pid = read_named_pid("dock.pid");
+	bool upgrade_watch = waybar_watch_upgrade;
+	bool cfg_dirty = waybar_cfg_dirty;
 
-	/* 先通知所有运行中的圆形图标任务栏 / 启动器 / 日历与护眼色彩刷新 */
+	waybar_watch_upgrade = false;
+	waybar_cfg_dirty = false;
+
+	/* 通知常驻守护（含 bar_live、Dock、浮层、Gamma）与静态芯片 */
 	signal_shell_overlays_usr2();
 	ms_sys_signal_gamma_daemon();
+	ms_bar_live_signal_waybar(MS_BAR_SIG_STATIC);
 
 	if (top_pid > 1) {
-		if (need_restart)
+		if (upgrade_watch)
 			return ms_bar_launch();
+		if (need_restart && cfg_dirty) {
+			if (kill(top_pid, SIGUSR2) != 0)
+				return ms_bar_launch();
+			return 0;
+		}
 		if (dock_pid > 1)
 			kill(dock_pid, SIGUSR2);
-		if (kill(top_pid, SIGUSR2) != 0)
-			return -errno;
 		return 0;
 	}
 
 	if (ms_is_niri_session()) {
 		pid_t niri_wb = find_session_waybar_pid();
 
-		reload_niri_config();
-		reload_mako_config();
+		if (niri_kdl_dirty) {
+			reload_niri_config();
+			niri_kdl_dirty = false;
+		}
+		if (mako_cfg_dirty) {
+			reload_mako_config();
+			mako_cfg_dirty = false;
+		}
 		if (niri_wb <= 1)
 			return 0;
-		if (need_restart)
+		if (upgrade_watch)
 			return restart_niri_waybar(niri_wb);
-		if (kill(niri_wb, SIGUSR2) != 0)
-			return -errno;
+		if (need_restart && cfg_dirty && kill(niri_wb, SIGUSR2) != 0)
+			return restart_niri_waybar(niri_wb);
 	}
 	return 0;
 }
 
 /* ---------- 6. 直接更换桌面壁纸（Plasma / Niri swaybg） ---------- */
 
-static int swaybg_pid_path(char *buf, size_t cap)
+static int cache_file_path(const char *name, char *buf, size_t cap)
 {
 	char *dir = g_build_filename(g_get_user_cache_dir(), MS_APP_NAME, NULL);
 	int ret;
@@ -2122,7 +2528,7 @@ static int swaybg_pid_path(char *buf, size_t cap)
 		g_free(dir);
 		return -EIO;
 	}
-	ret = join_path(buf, cap, dir, "swaybg.pid");
+	ret = join_path(buf, cap, dir, name);
 	g_free(dir);
 	return ret;
 }
@@ -2135,7 +2541,7 @@ static void stop_managed_swaybg(void)
 	char *comm = NULL;
 	long val;
 
-	if (swaybg_pid_path(pfile, sizeof(pfile)) != 0)
+	if (cache_file_path("swaybg.pid", pfile, sizeof(pfile)) != 0)
 		return;
 	if (!g_file_get_contents(pfile, &txt, NULL, NULL))
 		return;
@@ -2154,15 +2560,117 @@ static void stop_managed_swaybg(void)
 	unlink(pfile);
 }
 
-static int apply_wall_swaybg(const char *path)
+static void stop_active_wall_fade(void)
 {
-	char *bin = g_find_program_in_path("swaybg");
+	char pfile[MS_PATH_MAX];
+	char *txt = NULL;
+	long val;
+
+	if (cache_file_path("wall-fade.pid", pfile, sizeof(pfile)) != 0)
+		return;
+	if (!g_file_get_contents(pfile, &txt, NULL, NULL))
+		return;
+	val = strtol(txt, NULL, 10);
+	g_free(txt);
+	if (val > 1 && pid_is_live_comm((pid_t)val, "gamut"))
+		kill((pid_t)val, SIGTERM);
+	unlink(pfile);
+}
+
+static bool probe_running_swaybg_path(char *buf, size_t cap)
+{
+	char pfile[MS_PATH_MAX];
+	char cpath[64];
+	char *txt = NULL;
+	char *cmd = NULL;
+	gsize len = 0;
+	gsize pos = 0;
+	long pid;
+	bool next_i = false;
+	bool found = false;
+
+	if (cache_file_path("swaybg.pid", pfile, sizeof(pfile)) != 0 ||
+	    !g_file_get_contents(pfile, &txt, NULL, NULL))
+		return false;
+	pid = strtol(txt, NULL, 10);
+	g_free(txt);
+	if (pid <= 1)
+		return false;
+	snprintf(cpath, sizeof(cpath), "/proc/%ld/cmdline", pid);
+	if (!g_file_get_contents(cpath, &cmd, &len, NULL) || len == 0) {
+		g_free(cmd);
+		return false;
+	}
+	while (pos < len) {
+		const char *tok = cmd + pos;
+		size_t slen = strnlen(tok, (size_t)(len - pos));
+
+		if (next_i && g_file_test(tok, G_FILE_TEST_IS_REGULAR)) {
+			snprintf(buf, cap, "%s", tok);
+			found = true;
+			break;
+		}
+		next_i = strcmp(tok, "-i") == 0;
+		pos += slen + 1;
+	}
+	g_free(cmd);
+	return found;
+}
+
+static bool read_last_wallpaper_path(char *buf, size_t cap)
+{
+	char lfile[MS_PATH_MAX];
+	char *txt = NULL;
+
+	if (!buf || cap == 0)
+		return false;
+	buf[0] = '\0';
+	if (cache_file_path("last-wallpaper.txt", lfile, sizeof(lfile)) == 0 &&
+	    g_file_get_contents(lfile, &txt, NULL, NULL)) {
+		g_strstrip(txt);
+		if (txt[0] != '\0' &&
+		    g_file_test(txt, G_FILE_TEST_IS_REGULAR)) {
+			snprintf(buf, cap, "%s", txt);
+			g_free(txt);
+			return true;
+		}
+		g_free(txt);
+	}
+	return probe_running_swaybg_path(buf, cap);
+}
+
+static void (*g_wall_trans_hook)(const char *path, void *ud);
+static void *g_wall_trans_ud;
+
+void ms_wallpaper_set_transition_hook(void (*fn)(const char *path, void *ud),
+				      void *ud)
+{
+	g_wall_trans_hook = fn;
+	g_wall_trans_ud = ud;
+}
+
+static void save_last_wallpaper_path(const char *path)
+{
+	char lfile[MS_PATH_MAX];
+
+	if (!path || path[0] == '\0')
+		return;
+	if (cache_file_path("last-wallpaper.txt", lfile, sizeof(lfile)) == 0)
+		write_text_file(lfile, path);
+}
+
+int ms_wallpaper_apply_swaybg_now(const char *path)
+{
+	char *bin;
 	char pfile[MS_PATH_MAX];
 	char pid_buf[32];
 	char *argv[6];
 	GPid child = 0;
 	GError *err = NULL;
 
+	if (!path || path[0] == '\0')
+		return -EINVAL;
+	bin = g_find_program_in_path("swaybg");
 	if (!bin)
 		return -ENOENT;
 	ms_wall_daemon_stop();
@@ -2181,12 +2689,58 @@ static int apply_wall_swaybg(const char *path)
 		g_free(bin);
 		return -EIO;
 	}
-	if (child > 1 && swaybg_pid_path(pfile, sizeof(pfile)) == 0) {
+	if (child > 1 &&
+	    cache_file_path("swaybg.pid", pfile, sizeof(pfile)) == 0) {
 		snprintf(pid_buf, sizeof(pid_buf), "%d\n", (int)child);
 		write_text_file(pfile, pid_buf);
 	}
+	save_last_wallpaper_path(path);
 	g_free(bin);
 	return 0;
+}
+
+static int apply_wall_swaybg(const char *path)
+{
+	char prev[MS_PATH_MAX] = "";
+	char ipc_cmd[MS_PATH_MAX + 16];
+	char bin_path[MS_PATH_MAX];
+	char *swaybg_bin = g_find_program_in_path("swaybg");
+	char *argv[5];
+	const char *wdisp = g_getenv("WAYLAND_DISPLAY");
+	GError *err = NULL;
+
+	if (!swaybg_bin)
+		return -ENOENT;
+	g_free(swaybg_bin);
+
+	/* 存在不同的上一张壁纸时优先走常驻守护零延迟圆形扩张过渡 */
+	if (wdisp && wdisp[0] != '\0' &&
+	    read_last_wallpaper_path(prev, sizeof(prev)) &&
+	    strcmp(prev, path) != 0) {
+		stop_active_wall_fade();
+		save_last_wallpaper_path(path);
+		if (g_wall_trans_hook) {
+			g_wall_trans_hook(path, g_wall_trans_ud);
+			return 0;
+		}
+		if (snprintf(ipc_cmd, sizeof(ipc_cmd), "wallfade:%s", path) <
+		    (int)sizeof(ipc_cmd) &&
+		    ms_shell_ipc_send(ipc_cmd))
+			return 0;
+		resolve_self_binary(bin_path, sizeof(bin_path));
+		argv[0] = bin_path;
+		argv[1] = (char *)"--wall-fade";
+		argv[2] = prev;
+		argv[3] = (char *)path;
+		argv[4] = NULL;
+		if (g_spawn_async(NULL, argv, NULL,
+				  G_SPAWN_STDOUT_TO_DEV_NULL |
+				  G_SPAWN_STDERR_TO_DEV_NULL,
+				  NULL, NULL, NULL, &err))
+			return 0;
+		g_clear_error(&err);
+	}
+	return ms_wallpaper_apply_swaybg_now(path);
 }
 
 static int apply_wall_plasma(const char *path)

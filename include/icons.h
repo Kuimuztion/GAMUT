@@ -202,6 +202,15 @@ const char *ms_icon_mode_label(enum ms_icon_mode mode);
 const char *ms_icon_check_label(enum ms_icon_check_state state);
 
 /*
+ * ms_icon_style_label - 获取应用图标视觉风格的简明中文标签
+ * @style: 视觉风格枚举值（原色圆形或 Material 主题单色）
+ *
+ * 返回值: 静态只读中文字符串，永不为 NULL。
+ * 线程安全: 是。
+ */
+const char *ms_icon_style_label(enum ms_icon_style style);
+
+/*
  * ms_icon_theme_detect - 动态查询当前桌面用户正在使用的图标皮肤名称
  * @buf: 接收皮肤名称缓冲区，非 NULL
  * @cap: 缓冲区容量（字节）
@@ -266,6 +275,22 @@ struct ms_rgb ms_icon_pick_plate(const struct ms_icon_analysis *info,
 				 const struct ms_palette *pal);
 
 /*
+ * ms_icon_pick_monochrome_colors - 从当前动态色板派生 Material 单色圆标双色
+ * @pal:       当前 Material 3 动态色板（含深浅模式），可为 NULL（回退默认）
+ * @plate_out: 可选输出圆形底盘容器色，可为 NULL
+ * @ink_out:   可选输出高对比单色前景轮廓色，可为 NULL
+ *
+ * 浅色模式采用明快 primary_container 圆形底盘 + 深色 on_primary_container
+ * 前景；深色模式采用深邃 primary_container 圆形底盘 + 柔亮高饱和主色前景。
+ *
+ * 返回值: 无。
+ * 线程安全: 是。
+ */
+void ms_icon_pick_monochrome_colors(const struct ms_palette *pal,
+				    struct ms_rgb *plate_out,
+				    struct ms_rgb *ink_out);
+
+/*
  * ms_icon_process - 参照 maff 4x SSAA 算法生成标准圆形 Material 图标 PNG
  * @src_path:    源图标绝对路径，非 NULL
  * @dst_path:    输出 PNG 绝对路径（自动建目录），非 NULL
@@ -283,6 +308,27 @@ struct ms_rgb ms_icon_pick_plate(const struct ms_icon_analysis *info,
 int ms_icon_process(const char *src_path, const char *dst_path,
 		    enum ms_icon_mode mode, struct ms_rgb plate_rgb,
 		    int target_size);
+
+/*
+ * ms_icon_process_styled - 按指定视觉风格生成原色圆形或 Material 单色圆形 PNG
+ * @src_path:    源图标绝对路径，非 NULL
+ * @dst_path:    输出 PNG 绝对路径（自动建目录），非 NULL
+ * @mode:        原色圆形模式下的几何处理策略（单色模式忽略）
+ * @style:       目标视觉风格（MS_ICON_STYLE_COLOR / MS_ICON_STYLE_MATERIAL）
+ * @plate_rgb:   圆形底盘颜色
+ * @ink_rgb:     Material 单色模式前景轮廓颜色（原色模式忽略）
+ * @target_size: 输出正方形像素边长（<= 0 时默认 480）
+ *
+ * 当 @style == MS_ICON_STYLE_MATERIAL 时，以纯 C 像素引擎自动分离前景图形并
+ * 经 Cairo 抗锯齿绘制标准 444.84/480 圆形底盘与单色前景，写入 ms4 指纹。
+ *
+ * 返回值: 0 成功；-EINVAL 参数非法；-ENOENT 源文件缺失；-EIO 渲染或落盘失败。
+ * 线程安全: 是（针对互不冲突的 @dst_path 可多线程并发调用）。
+ */
+int ms_icon_process_styled(const char *src_path, const char *dst_path,
+			   enum ms_icon_mode mode, enum ms_icon_style style,
+			   struct ms_rgb plate_rgb, struct ms_rgb ink_rgb,
+			   int target_size);
 
 /*
  * ms_icon_output_dir - 获取并创建 ~/.local/share/icons/material-shell 路径

@@ -19,6 +19,7 @@
 #include "calendar.h"
 #include "config.h"
 #include "dock.h"
+#include "hub_ui.h"
 #include "i18n.h"
 #include "icon_watch.h"
 #include "icons.h"
@@ -27,11 +28,13 @@
 #include "palette.h"
 #include "quick_panel.h"
 #include "render.h"
+#include "right_panel.h"
 #include "screenshot.h"
 #include "shell_daemon.h"
 #include "shell_ipc.h"
 #include "sys_ctrl.h"
 #include "wall_daemon.h"
+#include "wall_fade.h"
 #include "wall_lib.h"
 
 /* 命令行开关解析快照：cli_only=true 表示执行完动作后退出而不打开设置窗口 */
@@ -49,6 +52,11 @@ struct cli_opts {
 	bool		do_notif;
 	bool		do_clip;
 	bool		do_devices;
+	bool		do_network;
+	bool		do_bluetooth;
+	bool		do_audio;
+	bool		do_hub;
+	const char	*hub_tab;
 	bool		do_launcher;
 	bool		do_launcher_daemon;
 	bool		do_dock;
@@ -72,9 +80,12 @@ struct cli_opts {
 	const char	*live_wallpaper;
 	const char	*mode;
 	const char	*style;
+	const char	*icon_style;
 	const char	*page;
 	const char	*icon_src;
 	const char	*icon_dst;
+	const char	*fade_old;
+	const char	*fade_new;
 };
 
 static void print_usage(void)
@@ -93,6 +104,10 @@ static void print_usage(void)
 	       "  --notifications           切换弹出左上角通知中心面板\n"
 	       "  --clipboard               切换弹出左上角剪贴板历史面板\n"
 	       "  --devices                 切换弹出左上角设备与分区面板\n"
+	       "  --network                 切换弹出右上角网络管理浮层\n"
+	       "  --bluetooth               切换弹出右上角蓝牙管理浮层\n"
+	       "  --audio                   切换弹出右上角音频控制浮层\n"
+	       "  --hub [页名]              打开软件与系统控制中心 (Win+H)\n"
 	       "  --wallpaper <路径>        从壁纸采样 Material 3 配色\n"
 	       "  --live-wallpaper <目录>   切换 Wallpaper Engine 动态壁纸\n"
 	       "  --wallpaper-daemon        运行自研 Wayland 动态壁纸渲染守护\n"
@@ -102,6 +117,8 @@ static void print_usage(void)
 	       "  --mode <dark|light|auto>  设置深色 / 浅色 / 自动明暗\n"
 	       "  --toggle-theme            在深色与浅色模式间切换\n"
 	       "  --style <islands|fullbar> 切换胶囊岛 / 磨砂通栏形态\n"
+	       "  --icon-style <color|material>\n"
+	       "                            设置原色圆形或 Material 单色圆标\n"
 	       "  --process-icon <源文件>   按三分支规则智能圆形化图标\n"
 	       "  --out <目标PNG>           指定 --process-icon 输出路径\n"
 	       "  --auto-icons              动态皮肤扫描并全量圆形化核验\n"
@@ -161,6 +178,20 @@ static int parse_args(int argc, char **argv, struct cli_opts *o)
 		} else if (strcmp(a, "--devices") == 0) {
 			o->do_devices = true;
 			o->cli_only = true;
+		} else if (strcmp(a, "--network") == 0) {
+			o->do_network = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--bluetooth") == 0) {
+			o->do_bluetooth = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--audio") == 0) {
+			o->do_audio = true;
+			o->cli_only = true;
+		} else if (strcmp(a, "--hub") == 0) {
+			o->do_hub = true;
+			o->cli_only = true;
+			if (i + 1 < argc && argv[i + 1][0] != '-')
+				o->hub_tab = argv[++i];
 		} else if (strcmp(a, "--auto-icons") == 0) {
 			o->do_auto_icons = true;
 			o->cli_only = true;
@@ -212,11 +243,17 @@ static int parse_args(int argc, char **argv, struct cli_opts *o)
 		} else if (strcmp(a, "--style") == 0 && i + 1 < argc) {
 			o->style = argv[++i];
 			o->layout_changed = true;
+		} else if (strcmp(a, "--icon-style") == 0 && i + 1 < argc) {
+			o->icon_style = argv[++i];
 		} else if (strcmp(a, "--process-icon") == 0 && i + 1 < argc) {
 			o->icon_src = argv[++i];
 			o->cli_only = true;
 		} else if (strcmp(a, "--out") == 0 && i + 1 < argc) {
 			o->icon_dst = argv[++i];
+		} else if (strcmp(a, "--wall-fade") == 0 && i + 2 < argc) {
+			o->fade_old = argv[++i];
+			o->fade_new = argv[++i];
+			o->cli_only = true;
 		} else if (strcmp(a, "--apply") == 0) {
 			o->do_apply = true;
 			o->cli_only = true;
@@ -267,8 +304,10 @@ static int run_process_icon(const struct cli_opts *o,
 {
 	struct ms_icon_analysis info;
 	struct ms_rgb plate;
+	struct ms_rgb ink = { 0, 0, 0 };
 	char default_out[MS_PATH_MAX];
 	char hex[16];
+	char ink_hex[16];
 	const char *dst = o->icon_dst;
 	int ret;
 
@@ -289,6 +328,25 @@ static int run_process_icon(const struct cli_opts *o,
 		dst = default_out;
 	}
 
+	if (cfg->icon_style == MS_ICON_STYLE_MATERIAL) {
+		ms_icon_pick_monochrome_colors(pal, &plate, &ink);
+		ret = ms_icon_process_styled(o->icon_src, dst, info.recommended,
+					     MS_ICON_STYLE_MATERIAL,
+					     plate, ink, cfg->icon_out_size);
+		if (ret != 0) {
+			fprintf(stderr, "material-shell: 转换图标失败 (%d)\n",
+				ret);
+			return 1;
+		}
+		ms_rgb_to_hex(plate, hex, sizeof(hex));
+		ms_rgb_to_hex(ink, ink_hex, sizeof(ink_hex));
+		printf("style=material shape=%s plate=%s ink=%s size=%dx%d "
+		       "out=%s\n",
+		       ms_icon_shape_label(info.shape), hex, ink_hex,
+		       cfg->icon_out_size, cfg->icon_out_size, dst);
+		return 0;
+	}
+
 	plate = ms_icon_pick_plate(&info, info.recommended, cfg, pal);
 	ms_rgb_to_hex(plate, hex, sizeof(hex));
 	ret = ms_icon_process(o->icon_src, dst, info.recommended, plate,
@@ -297,7 +355,7 @@ static int run_process_icon(const struct cli_opts *o,
 		fprintf(stderr, "material-shell: 转换图标失败 (%d)\n", ret);
 		return 1;
 	}
-	printf("shape=%s mode=%s plate=%s size=%dx%d out=%s\n",
+	printf("style=color shape=%s mode=%s plate=%s size=%dx%d out=%s\n",
 	       ms_icon_shape_label(info.shape),
 	       ms_icon_mode_label(info.recommended),
 	       hex, cfg->icon_out_size, cfg->icon_out_size, dst);
@@ -383,6 +441,18 @@ static int apply_cli_mutations(const struct cli_opts *o, struct ms_config *cfg)
 		else {
 			fprintf(stderr, "material-shell: 无效顶栏形态 '%s'\n",
 				o->style);
+			return 2;
+		}
+	}
+
+	if (o->icon_style) {
+		if (strcmp(o->icon_style, "material") == 0)
+			cfg->icon_style = MS_ICON_STYLE_MATERIAL;
+		else if (strcmp(o->icon_style, "color") == 0)
+			cfg->icon_style = MS_ICON_STYLE_COLOR;
+		else {
+			fprintf(stderr, "material-shell: 无效图标风格 '%s'\n",
+				o->icon_style);
 			return 2;
 		}
 	}
@@ -492,6 +562,14 @@ static int run_cli_actions(const struct cli_opts *o,
 		return ms_panel_toggle(cfg, pal, MS_PANEL_TAB_CLIP);
 	if (o->do_devices)
 		return ms_panel_toggle(cfg, pal, MS_PANEL_TAB_DEVICES);
+	if (o->do_network)
+		return ms_rpanel_run(cfg, pal, MS_RPANEL_NET);
+	if (o->do_bluetooth)
+		return ms_rpanel_run(cfg, pal, MS_RPANEL_BT);
+	if (o->do_audio)
+		return ms_rpanel_run(cfg, pal, MS_RPANEL_AUDIO);
+	if (o->do_hub)
+		return ms_hub_run(cfg, pal, o->hub_tab);
 	if (o->do_icon_daemon)
 		return ms_icon_daemon_run(cfg, pal, o->do_apply_icons);
 	if (o->do_niri_ws)
@@ -601,6 +679,12 @@ int main(int argc, char **argv)
 		return 0;
 	if (opts.do_devices && ms_panel_try_toggle_daemon(MS_PANEL_TAB_DEVICES))
 		return 0;
+	if (opts.do_network && ms_shell_ipc_send("rpanel:net"))
+		return 0;
+	if (opts.do_bluetooth && ms_shell_ipc_send("rpanel:bt"))
+		return 0;
+	if (opts.do_audio && ms_shell_ipc_send("rpanel:audio"))
+		return 0;
 	if (opts.do_dock_toggle)
 		return ms_dock_try_toggle_daemon() ? 0 : 1;
 
@@ -612,6 +696,9 @@ int main(int argc, char **argv)
 		g_setenv("GSK_RENDERER", "gl", TRUE);
 	else
 		g_setenv("GSK_RENDERER", "cairo", FALSE);
+
+	if (opts.fade_old && opts.fade_new)
+		return ms_wall_fade_run(opts.fade_old, opts.fade_new);
 
 	if (opts.do_shot_screen || opts.do_shot_region) {
 		struct ms_screenshot_opts sopts;

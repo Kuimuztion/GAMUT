@@ -28,6 +28,7 @@
 #include "quick_panel.h"
 #include "shell_ipc.h"
 #include "theme_css.h"
+#include "thumbs.h"
 
 #define PANEL_APP_ID		MS_APP_ID ".panel"
 #define PANEL_WIDTH		440		/* 快捷抽屉固定逻辑宽度（px） */
@@ -1083,7 +1084,8 @@ static void clip_thumb_entry_free(gpointer data)
 
 static GdkTexture *load_clip_texture(struct panel_state *st, const char *path)
 {
-	GdkTexture *tex;
+	GdkTexture *tex = NULL;
+	GdkPixbuf *pb;
 
 	if (!st || !path || path[0] == '\0')
 		return NULL;
@@ -1092,7 +1094,15 @@ static GdkTexture *load_clip_texture(struct panel_state *st, const char *path)
 		if (tex)
 			return tex;
 	}
-	tex = gdk_texture_new_from_filename(path, NULL);
+	pb = ms_png_load_pixbuf(path);
+	if (pb) {
+		G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+		tex = gdk_texture_new_for_pixbuf(pb);
+		G_GNUC_END_IGNORE_DEPRECATIONS
+		g_object_unref(pb);
+	} else {
+		tex = gdk_texture_new_from_filename(path, NULL);
+	}
 	if (!tex)
 		return NULL;
 	if (st->clip_tex_cache)
@@ -1112,6 +1122,7 @@ static const struct clip_thumb_entry *load_clip_card_thumb(
 	int ow = 0;
 	int oh = 0;
 	GdkTexture *tex = NULL;
+	GdkPixbuf *pb = NULL;
 
 	if (!st || !path || path[0] == '\0')
 		return NULL;
@@ -1120,7 +1131,13 @@ static const struct clip_thumb_entry *load_clip_card_thumb(
 		if (e)
 			return e;
 	}
-	if (!gdk_pixbuf_get_file_info(path, &ow, &oh)) {
+	if (ms_png_probe_size(path, &ow, &oh)) {
+		if (ow <= PANEL_CLIP_DEC_MAX_W && oh <= PANEL_CLIP_DEC_MAX_H)
+			pb = ms_png_load_pixbuf(path);
+		else
+			pb = ms_png_load_scaled(path, PANEL_CLIP_DEC_MAX_W,
+						PANEL_CLIP_DEC_MAX_H, true);
+	} else if (!gdk_pixbuf_get_file_info(path, &ow, &oh)) {
 		tex = gdk_texture_new_from_filename(path, NULL);
 		if (!tex)
 			return NULL;
@@ -1129,16 +1146,15 @@ static const struct clip_thumb_entry *load_clip_card_thumb(
 	} else if (ow <= PANEL_CLIP_DEC_MAX_W && oh <= PANEL_CLIP_DEC_MAX_H) {
 		tex = gdk_texture_new_from_filename(path, NULL);
 	} else {
-		GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(
+		pb = gdk_pixbuf_new_from_file_at_scale(
 			path, PANEL_CLIP_DEC_MAX_W, PANEL_CLIP_DEC_MAX_H,
 			TRUE, NULL);
-
-		if (pb) {
-			G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-			tex = gdk_texture_new_for_pixbuf(pb);
-			G_GNUC_END_IGNORE_DEPRECATIONS
-			g_object_unref(pb);
-		}
+	}
+	if (pb) {
+		G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+		tex = gdk_texture_new_for_pixbuf(pb);
+		G_GNUC_END_IGNORE_DEPRECATIONS
+		g_object_unref(pb);
 	}
 	if (!tex)
 		return NULL;
@@ -2340,16 +2356,6 @@ static gboolean on_dev_poll_tick(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
-static gboolean on_dev_boot_warm(gpointer data)
-{
-	struct panel_state *st = data;
-
-	st->dev_boot_id = 0;
-	if (!st->destroyed)
-		start_dev_refresh_async(st);
-	return G_SOURCE_REMOVE;
-}
-
 /* ---------- 4. 统一抽屉切换、隐藏与窗口装配 ---------- */
 
 static void sync_dev_poll_timer(struct panel_state *st)
@@ -2413,10 +2419,19 @@ static void dismiss_panel(struct panel_state *st)
 		g_source_remove(st->dev_poll_id);
 		st->dev_poll_id = 0;
 	}
-	if (st->daemon_mode)
+	if (st->daemon_mode) {
 		gtk_widget_set_visible(st->win, FALSE);
-	else
+		if (st->clip_list) {
+			clear_box_children(st->clip_list);
+			st->clip_dirty = true;
+		}
+		if (st->clip_thumb_cache)
+			g_hash_table_remove_all(st->clip_thumb_cache);
+	} else {
 		gtk_window_close(GTK_WINDOW(st->win));
+	}
+	if (st->clip_tex_cache)
+		g_hash_table_remove_all(st->clip_tex_cache);
 	ms_trim_heap();
 }
 
@@ -2849,20 +2864,26 @@ static void init_panel_window(GtkApplication *app, struct panel_state *st)
 	gtk_box_append(GTK_BOX(root), st->stack);
 	gtk_window_set_child(GTK_WINDOW(st->win), root);
 
-	rebuild_notif_ui(st);
-	rebuild_clip_ui(st);
-	rebuild_dev_ui(st);
-	select_panel_tab(st, st->active_tab);
-
-	start_mako_sync_async(st, true);
-	start_dbus_notif_monitor(st);
-	start_clip_watcher(st);
-
 	if (st->daemon_mode) {
+		/*
+		 * 守护冷启动仅保活剪贴板与通知后台监听，延后三页卡片与缩略图
+		 * 渲染至首次点击展开时按需构建，节省约 18 MiB 常驻内存。
+		 */
+		st->notif_dirty = true;
+		st->clip_dirty = true;
+		st->dev_dirty = true;
+		start_mako_sync_async(st, true);
+		start_dbus_notif_monitor(st);
+		start_clip_watcher(st);
 		gtk_widget_set_visible(st->win, FALSE);
-		/* 启动后 1 秒后台预热设备与分区快照，确保首次点击秒开 */
-		st->dev_boot_id = g_timeout_add(1000, on_dev_boot_warm, st);
 	} else {
+		rebuild_notif_ui(st);
+		rebuild_clip_ui(st);
+		rebuild_dev_ui(st);
+		select_panel_tab(st, st->active_tab);
+		start_mako_sync_async(st, true);
+		start_dbus_notif_monitor(st);
+		start_clip_watcher(st);
 		start_dev_refresh_async(st);
 		present_panel(st, st->active_tab);
 	}

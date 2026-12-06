@@ -85,6 +85,7 @@ struct ms_app_state {
 	GtkWidget		*ws_btns[3];
 	GtkWidget		*ws_style_btns[3];
 	GtkWidget		*dock_mode_btns[3];
+	GtkWidget		*dock_pos_btns[3];
 	GtkWidget		*font_dd;
 	GtkWidget		*font_entry;
 	GtkWidget		*wall_page;
@@ -107,8 +108,6 @@ struct ms_app_state {
 	struct ms_palette	pal;
 	guint			sync_source;
 	guint			boot_idle_id;
-	guint			prebuild_idle_id;
-	int			prebuild_next;
 	guint			lang_idle_id;
 	guint			local_rot_id;
 	bool			local_rot_on;
@@ -317,6 +316,7 @@ static void sync_widgets_from_cfg(struct ms_app_state *st)
 	set_seg_active(st->ws_btns, 3, (int)st->cfg.ws_mode);
 	set_seg_active(st->ws_style_btns, 3, (int)st->cfg.ws_style);
 	set_seg_active(st->dock_mode_btns, 3, (int)st->cfg.dock_mode);
+	set_seg_active(st->dock_pos_btns, 3, (int)st->cfg.dock_pos);
 
 	if (st->font_dd) {
 		for (i = 0; font_presets[i]; ++i) {
@@ -407,7 +407,7 @@ static void on_style_seg_clicked(GtkButton *btn, gpointer data)
 		return;
 	st->cfg.bar_style = (enum ms_bar_style)val;
 	set_seg_active(st->style_btns, 2, val);
-	schedule_apply(st, true);
+	schedule_apply(st, false);
 }
 
 static void on_ws_seg_clicked(GtkButton *btn, gpointer data)
@@ -419,7 +419,7 @@ static void on_ws_seg_clicked(GtkButton *btn, gpointer data)
 		return;
 	st->cfg.ws_mode = (enum ms_ws_mode)val;
 	set_seg_active(st->ws_btns, 3, val);
-	schedule_apply(st, true);
+	schedule_apply(st, false);
 }
 
 static void on_ws_style_seg_clicked(GtkButton *btn, gpointer data)
@@ -431,7 +431,7 @@ static void on_ws_style_seg_clicked(GtkButton *btn, gpointer data)
 		return;
 	st->cfg.ws_style = (enum ms_ws_style)val;
 	set_seg_active(st->ws_style_btns, 3, val);
-	schedule_apply(st, true);
+	schedule_apply(st, false);
 }
 
 static void on_dock_mode_seg_clicked(GtkButton *btn, gpointer data)
@@ -444,6 +444,19 @@ static void on_dock_mode_seg_clicked(GtkButton *btn, gpointer data)
 	st->cfg.dock_mode = (enum ms_dock_mode)val;
 	st->cfg.module_flags |= MS_MOD_BOTTOM_DOCK;
 	set_seg_active(st->dock_mode_btns, 3, val);
+	schedule_apply(st, false);
+}
+
+static void on_dock_pos_seg_clicked(GtkButton *btn, gpointer data)
+{
+	struct ms_app_state *st = data;
+	int val = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "seg-val"));
+
+	if (st->syncing_ui)
+		return;
+	st->cfg.dock_pos = (enum ms_dock_pos)val;
+	st->cfg.module_flags |= MS_MOD_BOTTOM_DOCK;
+	set_seg_active(st->dock_pos_btns, 3, val);
 	schedule_apply(st, false);
 }
 
@@ -950,7 +963,7 @@ static GtkWidget *build_appearance_page(struct ms_app_state *st)
 		     ms_tr("表面混入壁纸主色强度", "Surface Wallpaper Tint"),
 		     ms_tr("控制毛玻璃表面带入壁纸色调的比例",
 			   "Tint ratio blended into frosted surfaces"),
-		     MS_TILE_BOT, &st->cfg.surface_tint, 0.02, 0.24, 0.01,
+		     MS_TILE_BOT, &st->cfg.surface_tint, 0.04, 0.45, 0.01,
 		     MS_UNIT_PCT, false);
 
 	st->wall_page = ms_wall_ui_create(g1, &st->cfg, &hooks);
@@ -963,6 +976,7 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 	const char *ws_style_labels[3];
 	const char *ws_labels[3];
 	const char *dock_labels[3];
+	const char *dock_pos_labels[3];
 	GtkWidget *body;
 	GtkWidget *page = make_scroll_page(&body);
 	GtkWidget *g1 = make_group_box(
@@ -973,6 +987,7 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 	GtkWidget *seg_ws_style;
 	GtkWidget *seg_ws;
 	GtkWidget *seg_dock;
+	GtkWidget *seg_dock_pos;
 
 	styles[0] = ms_tr("悬浮胶囊岛", "Islands");
 	styles[1] = ms_tr("磨砂通栏", "Full Bar");
@@ -985,6 +1000,9 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 	dock_labels[0] = ms_tr("常驻显示", "Always");
 	dock_labels[1] = ms_tr("自动收起", "Auto-Hide");
 	dock_labels[2] = ms_tr("永远隐藏", "Hidden");
+	dock_pos_labels[0] = ms_tr("底部", "Bottom");
+	dock_pos_labels[1] = ms_tr("左侧", "Left");
+	dock_pos_labels[2] = ms_tr("右侧", "Right");
 
 	seg_style = make_seg_group(styles, 2, st->style_btns,
 				   G_CALLBACK(on_style_seg_clicked), st);
@@ -994,6 +1012,8 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 				G_CALLBACK(on_ws_seg_clicked), st);
 	seg_dock = make_seg_group(dock_labels, 3, st->dock_mode_btns,
 				  G_CALLBACK(on_dock_mode_seg_clicked), st);
+	seg_dock_pos = make_seg_group(dock_pos_labels, 3, st->dock_pos_btns,
+				      G_CALLBACK(on_dock_pos_seg_clicked), st);
 	gtk_box_append(GTK_BOX(g1), make_tile(
 		"dashboard", ms_tr("顶栏几何形态", "Bar Geometry"),
 		ms_tr("在 Android 17 三岛悬浮与整条磨砂通栏间一键切换",
@@ -1012,60 +1032,77 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 		      "Auto uses native Niri workspaces when in Niri"),
 		MS_TILE_MID, seg_ws));
 	gtk_box_append(GTK_BOX(g1), make_tile(
-		"dock", ms_tr("底部任务栏模式", "Bottom Dock Mode"),
-		ms_tr("自动收起不占工作区（贴底滑出）；永远隐藏不占空间，"
+		"dock", ms_tr("任务栏显示模式", "Dock Display Mode"),
+		ms_tr("自动收起不占工作区（贴边滑出）；永远隐藏不占空间，"
 		      "单按 Win 键呼出 / 再按收回",
-		      "Auto-hide reveals on bottom edge; Hidden reserves 0px "
+		      "Auto-hide reveals on edge; Hidden reserves 0px "
 		      "and toggles on single Super tap"),
-		MS_TILE_BOT, seg_dock));
+		MS_TILE_MID, seg_dock));
+	gtk_box_append(GTK_BOX(g1), make_tile(
+		"open_with", ms_tr("任务栏停靠位置", "Dock Position"),
+		ms_tr("自定义任务栏停靠在屏幕底部、左侧（Ubuntu 风格）"
+		      "或右侧",
+		      "Dock at bottom, left (Ubuntu style), or right edge"),
+		MS_TILE_BOT, seg_dock_pos));
 	gtk_box_append(GTK_BOX(body), g1);
 
 	add_switch_tile(st, g2, "notifications",
 			ms_tr("通知中心入口按钮", "Notification Center Button"),
 			ms_tr("位于启动器右侧，秒开查看全部历史通知与勿扰开关",
 			      "Quick-open notification history & DND"),
-			MS_TILE_TOP, MS_MOD_NOTIF, true);
+			MS_TILE_TOP, MS_MOD_NOTIF, false);
 	add_switch_tile(st, g2, "content_paste",
 			ms_tr("剪贴板历史入口按钮", "Clipboard History Button"),
 			ms_tr("收录复制过的文字与图片，点击复制按钮即可复用",
 			      "Quick-open clipboard history with 1-click copy"),
-			MS_TILE_MID, MS_MOD_CLIPBOARD, true);
+			MS_TILE_MID, MS_MOD_CLIPBOARD, false);
 	add_switch_tile(st, g2, "devices",
 			ms_tr("设备与分区入口按钮", "Devices & Storage Button"),
 			ms_tr("查看全部分区空间及 USB / Android 手机连接状态",
 			      "View disk partitions and USB/Android status"),
-			MS_TILE_MID, MS_MOD_DEVICES, true);
+			MS_TILE_MID, MS_MOD_DEVICES, false);
 	add_switch_tile(st, g2, "desktop_windows",
 			ms_tr("当前活动窗口标题", "Focused Window Title"),
 			ms_tr("左侧显示当前焦点应用窗口名称",
 			      "Show active window title on the left"),
-			MS_TILE_MID, MS_MOD_WINDOW, true);
+			MS_TILE_MID, MS_MOD_WINDOW, false);
 	add_switch_tile(st, g2, "music_note",
 			ms_tr("媒体播放胶囊 (MPRIS)", "Media Pill (MPRIS)"),
 			ms_tr("播放音乐/视频时自动高亮显示 tertiary 点缀胶囊",
 			      "Display now-playing media pill"),
-			MS_TILE_MID, MS_MOD_MEDIA, true);
+			MS_TILE_MID, MS_MOD_MEDIA, false);
 	add_switch_tile(st, g2, "memory",
 			ms_tr("系统监控胶囊 (CPU / 内存)",
 			      "System Metrics (CPU / RAM)"),
 			ms_tr("以等宽数字实时显示处理器与内存占用",
 			      "Show live CPU & memory usage"),
-			MS_TILE_MID, MS_MOD_METRICS, true);
+			MS_TILE_MID, MS_MOD_METRICS, false);
 	add_switch_tile(st, g2, "wifi",
 			ms_tr("网络快捷状态芯片", "Network Status Chip"),
-			ms_tr("显示有线 / Wi-Fi 连接状态，断网自动提示告警色",
-			      "Show Ethernet / Wi-Fi connection status"),
-			MS_TILE_MID, MS_MOD_NETWORK, true);
+			ms_tr("显示有线 / Wi-Fi 连接状态，点击弹出网络管理",
+			      "Show Ethernet / Wi-Fi status, click to manage"),
+			MS_TILE_MID, MS_MOD_NETWORK, false);
+	add_switch_tile(st, g2, "bluetooth",
+			ms_tr("蓝牙快捷状态芯片", "Bluetooth Quick Chip"),
+			ms_tr("点击弹出蓝牙控制中心，快速开关与配对连接设备",
+			      "Click to open Bluetooth control & pairing"),
+			MS_TILE_MID, MS_MOD_BLUETOOTH, false);
 	add_switch_tile(st, g2, "volume_up",
 			ms_tr("PipeWire 音量芯片", "PipeWire Volume Chip"),
-			ms_tr("支持滚轮调音量、左键静音、右键打开混音器",
-			      "Scroll volume, click mute, right-click mixer"),
-			MS_TILE_MID, MS_MOD_AUDIO, true);
+			ms_tr("左键一键静音、滚轮调音量、右键弹出音频控制中心",
+			      "Click mute, scroll volume, right audio panel"),
+			MS_TILE_MID, MS_MOD_AUDIO, false);
 	add_switch_tile(st, g2, "mic",
 			ms_tr("麦克风状态芯片", "Microphone Status Chip"),
-			ms_tr("实时显示麦克风状态，左键一键静音、滚轮调增益",
-			      "Show mic status, click mute, scroll gain"),
-			MS_TILE_MID, MS_MOD_MIC, true);
+			ms_tr("左键一键静音、右键弹出音频控制中心、滚轮调增益",
+			      "Click mute, right audio panel, scroll gain"),
+			MS_TILE_MID, MS_MOD_MIC, false);
+	add_switch_tile(st, g2, "system_update_alt",
+			ms_tr("软件与控制中心入口芯片",
+			      "Software & Control Hub Chip"),
+			ms_tr("点击直接打开跨发行版软件更新/安装/卸载窗口",
+			      "Click to open cross-distro Software Hub"),
+			MS_TILE_MID, MS_MOD_UPDATES, false);
 	add_switch_tile(st, g2, "apps",
 			ms_tr("系统托盘图标区", "System Tray"),
 			ms_tr("收纳后台常驻应用托盘图标",
@@ -1075,7 +1112,7 @@ static GtkWidget *build_layout_page(struct ms_app_state *st)
 			ms_tr("顶栏时钟显示秒数", "Show Seconds in Clock"),
 			ms_tr("开启后以 HH:MM:SS 每秒刷新中央时钟胶囊",
 			      "Display HH:MM:SS in center clock pill"),
-			MS_TILE_BOT, MS_MOD_CLOCK_SECS, true);
+			MS_TILE_BOT, MS_MOD_CLOCK_SECS, false);
 	gtk_box_append(GTK_BOX(body), g2);
 	return page;
 }
@@ -1111,13 +1148,13 @@ static GtkWidget *build_metrics_page(struct ms_app_state *st)
 		     MS_TILE_MID, &st->cfg.font_size, 11, 20, false);
 	add_int_tile(st, g1, "widgets",
 		     ms_tr("Material 图标字号", "Material Icon Size"),
-		     MS_TILE_BOT, &st->cfg.icon_size, 13, 24, true);
+		     MS_TILE_BOT, &st->cfg.icon_size, 13, 24, false);
 	gtk_box_append(GTK_BOX(body), g1);
 
 	add_int_tile(st, g2, "dashboard", ms_tr("顶栏高度", "Top Bar Height"),
 		     MS_TILE_TOP, &st->cfg.bar_height, 28, 54, true);
 	add_int_tile(st, g2, "layers",
-		     ms_tr("下方任务栏高度", "Bottom Dock Height"),
+		     ms_tr("任务栏尺寸（高/宽）", "Dock Size (H / W)"),
 		     MS_TILE_MID, &st->cfg.dock_height, 36, 76, false);
 	add_int_tile(st, g2, "dashboard", ms_tr("顶部外边距", "Top Margin"),
 		     MS_TILE_MID, &st->cfg.margin_top, 0, 24, true);
@@ -1130,7 +1167,7 @@ static GtkWidget *build_metrics_page(struct ms_app_state *st)
 		     ms_tr("内嵌胶囊圆角", "Chip Corner Radius"),
 		     MS_TILE_MID, &st->cfg.chip_radius, 4, 22, false);
 	add_int_tile(st, g2, "tune", ms_tr("模块间距", "Module Spacing"),
-		     MS_TILE_MID, &st->cfg.module_gap, 2, 18, true);
+		     MS_TILE_MID, &st->cfg.module_gap, 2, 18, false);
 	add_int_tile(st, g2, "tune",
 		     ms_tr("芯片水平内边距", "Chip Horizontal Padding"),
 		     MS_TILE_BOT, &st->cfg.chip_pad_x, 6, 20, false);
@@ -1495,10 +1532,6 @@ static void on_window_destroy(GtkWidget *w, gpointer data)
 		g_source_remove(st->boot_idle_id);
 		st->boot_idle_id = 0;
 	}
-	if (st->prebuild_idle_id != 0) {
-		g_source_remove(st->prebuild_idle_id);
-		st->prebuild_idle_id = 0;
-	}
 	if (st->lang_idle_id != 0) {
 		g_source_remove(st->lang_idle_id);
 		st->lang_idle_id = 0;
@@ -1607,28 +1640,6 @@ static void trigger_page_enter(struct ms_app_state *st, int idx)
 		ms_dev_ui_on_enter(st->dev_page);
 }
 
-static gboolean on_prebuild_pages_idle(gpointer data)
-{
-	struct ms_app_state *st = data;
-
-	if (!st->win) {
-		st->prebuild_idle_id = 0;
-		return G_SOURCE_REMOVE;
-	}
-	while (st->prebuild_next < MS_NAV_COUNT) {
-		int idx = st->prebuild_next++;
-
-		if (!st->page_built[idx]) {
-			ensure_page_built(st, idx);
-			if (idx == 6 && st->defapp_page)
-				ms_default_apps_ui_on_enter(st->defapp_page);
-			return G_SOURCE_CONTINUE;
-		}
-	}
-	st->prebuild_idle_id = 0;
-	return G_SOURCE_REMOVE;
-}
-
 static gboolean on_post_present_boot(gpointer data)
 {
 	struct ms_app_state *st = data;
@@ -1636,11 +1647,8 @@ static gboolean on_post_present_boot(gpointer data)
 	st->boot_idle_id = 0;
 	update_bar_indicators(st);
 	trigger_page_enter(st, st->active_idx);
-	/* 首帧渲染完成后在低优先级空闲帧静默预建其余页面骨架，切页零延迟 */
-	st->prebuild_next = 0;
-	if (st->prebuild_idle_id == 0)
-		st->prebuild_idle_id = g_idle_add_full(
-			G_PRIORITY_LOW, on_prebuild_pages_idle, st, NULL);
+	/* 其余导航页严格按需点击时构建，启动期零冗余控件与图标解码开销 */
+	ms_trim_heap();
 	return G_SOURCE_REMOVE;
 }
 
@@ -1717,16 +1725,13 @@ static gboolean on_lang_rebuild_idle(gpointer data)
 		g_source_remove(st->boot_idle_id);
 		st->boot_idle_id = 0;
 	}
-	if (st->prebuild_idle_id != 0) {
-		g_source_remove(st->prebuild_idle_id);
-		st->prebuild_idle_id = 0;
-	}
 	memset(st->page_built, 0, sizeof(st->page_built));
 	memset(st->theme_btns, 0, sizeof(st->theme_btns));
 	memset(st->style_btns, 0, sizeof(st->style_btns));
 	memset(st->ws_btns, 0, sizeof(st->ws_btns));
 	memset(st->ws_style_btns, 0, sizeof(st->ws_style_btns));
 	memset(st->dock_mode_btns, 0, sizeof(st->dock_mode_btns));
+	memset(st->dock_pos_btns, 0, sizeof(st->dock_pos_btns));
 	st->font_dd = NULL;
 	st->font_entry = NULL;
 	st->wall_page = NULL;

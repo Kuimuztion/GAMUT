@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "palette.h"
+#include "thumbs.h"
 
 /* 参照 lumigtk 的壁纸采样超参数：64px 缩略图 + 12 个 30° 色相分箱 */
 #define MS_HUE_BINS	12
@@ -53,17 +54,6 @@ static uint8_t to_u8(double v)
 	int iv = (int)(clamp01(v) * 255.0 + 0.5);
 
 	return (uint8_t)iv;
-}
-
-static struct ms_rgb rgb_mix(struct ms_rgb base, struct ms_rgb tint, double t)
-{
-	struct ms_rgb out;
-	double k = clamp01(t);
-
-	out.r = to_u8((base.r * (1.0 - k) + tint.r * k) / 255.0);
-	out.g = to_u8((base.g * (1.0 - k) + tint.g * k) / 255.0);
-	out.b = to_u8((base.b * (1.0 - k) + tint.b * k) / 255.0);
-	return out;
 }
 
 /*
@@ -428,8 +418,11 @@ int ms_palette_sample_image(const char *path,
 	if (!path || !seeds_out)
 		return -EINVAL;
 
-	pb = gdk_pixbuf_new_from_file_at_scale(path, MS_SAMPLE_SIZE,
-					       MS_SAMPLE_SIZE, TRUE, NULL);
+	pb = ms_png_load_scaled(path, MS_SAMPLE_SIZE, MS_SAMPLE_SIZE, true);
+	if (!pb)
+		pb = gdk_pixbuf_new_from_file_at_scale(path, MS_SAMPLE_SIZE,
+						       MS_SAMPLE_SIZE,
+						       TRUE, NULL);
 	if (!pb)
 		return -ENOENT;
 
@@ -552,34 +545,43 @@ static void fill_dark_accents(const struct ms_hsl seeds[MS_SEED_COUNT],
 		hsl_to_rgb(seeds[2].h, 0.76, 0.92), MS_WCAG_MIN);
 }
 
+/*
+ * fill_dark_surfaces - 基于壁纸种子色生成同色系深色 Material 3 表面层级
+ *
+ * 摒弃传统死板纯黑底色，直接继承种子色色相（绿->深墨绿、蓝->深海蓝、
+ * 粉->深玫瑰暗调），依据 surface_tint 调节表面饱和度，并以 WCAG 4.5:1
+ * 校核全部文字前景色确保清晰可读。
+ */
 static void fill_dark_surfaces(struct ms_rgb seed0, double tint,
 			       struct ms_palette *p)
 {
-	const struct ms_rgb s0 = { 16, 18, 24 };
-	const struct ms_rgb s1 = { 21, 24, 32 };
-	const struct ms_rgb s2 = { 27, 31, 42 };
-	const struct ms_rgb s3 = { 36, 41, 54 };
-	const struct ms_rgb s4 = { 46, 52, 68 };
-	const struct ms_rgb fg0 = { 236, 239, 246 };
-	const struct ms_rgb fg1 = { 186, 194, 210 };
-	const struct ms_rgb ol0 = { 140, 148, 168 };
-	const struct ms_rgb ol1 = { 68, 74, 92 };
+	struct ms_hsl sh = rgb_to_hsl(seed0);
+	double s_scale = sh.s < 0.08 ? sh.s / 0.08 : 1.0;
+	double base_s = clamp01(0.18 + tint * 1.15) * s_scale;
+	double hi_s = clamp01(base_s * 1.15);
+	struct ms_rgb fg0;
+	struct ms_rgb fg1;
 
-	p->surface = rgb_mix(s0, seed0, tint * 0.65);
-	p->surface_container_low = rgb_mix(s1, seed0, tint * 0.85);
-	p->surface_container = rgb_mix(s2, seed0, tint);
-	p->surface_container_high = rgb_mix(s3, seed0, tint * 1.18);
-	p->surface_container_highest = rgb_mix(s4, seed0, tint * 1.32);
+	if (base_s > 0.52)
+		base_s = 0.52;
+	if (hi_s > 0.58)
+		hi_s = 0.58;
 
-	p->on_surface = ensure_contrast(p->surface_container,
-					rgb_mix(fg0, p->primary, 0.06),
+	p->surface = hsl_to_rgb(sh.h, base_s * 0.88, 0.095);
+	p->surface_container_low = hsl_to_rgb(sh.h, base_s * 0.94, 0.125);
+	p->surface_container = hsl_to_rgb(sh.h, base_s, 0.160);
+	p->surface_container_high = hsl_to_rgb(sh.h, hi_s, 0.205);
+	p->surface_container_highest = hsl_to_rgb(sh.h, hi_s, 0.255);
+
+	fg0 = hsl_to_rgb(sh.h, clamp01(base_s * 0.35), 0.93);
+	fg1 = hsl_to_rgb(sh.h, clamp01(base_s * 0.40), 0.76);
+	p->on_surface = ensure_contrast(p->surface_container, fg0,
 					MS_WCAG_MIN);
-	p->on_surface_variant = ensure_contrast(p->surface_container,
-						rgb_mix(fg1, p->primary, 0.10),
+	p->on_surface_variant = ensure_contrast(p->surface_container, fg1,
 						MS_WCAG_MIN);
-	p->outline = rgb_mix(ol0, p->primary, 0.15);
-	p->outline_variant = rgb_mix(ol1, p->primary, 0.18);
-	p->glass_highlight = (struct ms_rgb){ 255, 255, 255 };
+	p->outline = hsl_to_rgb(sh.h, clamp01(base_s * 0.60), 0.56);
+	p->outline_variant = hsl_to_rgb(sh.h, clamp01(base_s * 0.55), 0.32);
+	p->glass_highlight = hsl_to_rgb(sh.h, clamp01(base_s * 0.30), 0.96);
 
 	p->error = (struct ms_rgb){ 255, 180, 171 };
 	p->on_error = (struct ms_rgb){ 105, 0, 5 };
@@ -593,66 +595,80 @@ static void fill_light_accents(const struct ms_hsl seeds[MS_SEED_COUNT],
 	const struct ms_rgb white = { 255, 255, 255 };
 
 	p->primary = hsl_to_rgb(seeds[0].h,
-				scale_sat(seeds[0].s, 0.78, boost, 0.44, 0.88),
-				0.38);
+				scale_sat(seeds[0].s, 0.82, boost, 0.48, 0.90),
+				0.34);
 	p->on_primary = ensure_contrast(p->primary, white, MS_WCAG_MIN);
 	p->primary_container = hsl_to_rgb(seeds[0].h,
-					  scale_sat(seeds[0].s, 0.78, boost,
-						    0.42, 0.88), 0.89);
+					  scale_sat(seeds[0].s, 0.82, boost,
+						    0.46, 0.88), 0.77);
 	p->on_primary_container = ensure_contrast(
 		p->primary_container,
-		hsl_to_rgb(seeds[0].h, 0.75, 0.16), MS_WCAG_MIN);
+		hsl_to_rgb(seeds[0].h, 0.78, 0.13), MS_WCAG_MIN);
 
 	p->secondary = hsl_to_rgb(seeds[1].h,
-				  scale_sat(seeds[1].s, 0.45, boost, 0.24,
-					    0.54), 0.38);
+				  scale_sat(seeds[1].s, 0.48, boost, 0.26,
+					    0.58), 0.35);
 	p->on_secondary = ensure_contrast(p->secondary, white, MS_WCAG_MIN);
 	p->secondary_container = hsl_to_rgb(seeds[1].h,
-					    scale_sat(seeds[1].s, 0.48, boost,
-						      0.24, 0.58), 0.88);
+					    scale_sat(seeds[1].s, 0.56, boost,
+						      0.30, 0.66), 0.80);
 	p->on_secondary_container = ensure_contrast(
 		p->secondary_container,
-		hsl_to_rgb(seeds[1].h, 0.58, 0.16), MS_WCAG_MIN);
+		hsl_to_rgb(seeds[1].h, 0.62, 0.14), MS_WCAG_MIN);
 
 	p->tertiary = hsl_to_rgb(seeds[2].h,
-				 scale_sat(seeds[2].s, 0.72, boost, 0.40, 0.82),
-				 0.38);
+				 scale_sat(seeds[2].s, 0.76, boost, 0.42, 0.86),
+				 0.35);
 	p->on_tertiary = ensure_contrast(p->tertiary, white, MS_WCAG_MIN);
 	p->tertiary_container = hsl_to_rgb(seeds[2].h,
-					   scale_sat(seeds[2].s, 0.76, boost,
-						     0.42, 0.88), 0.89);
+					   scale_sat(seeds[2].s, 0.78, boost,
+						     0.44, 0.88), 0.80);
 	p->on_tertiary_container = ensure_contrast(
 		p->tertiary_container,
-		hsl_to_rgb(seeds[2].h, 0.72, 0.16), MS_WCAG_MIN);
+		hsl_to_rgb(seeds[2].h, 0.75, 0.14), MS_WCAG_MIN);
 }
 
+/*
+ * fill_light_surfaces - 基于壁纸种子色生成同色系浅色 Material 3 表面层级
+ *
+ * 摒弃近乎纯白的过淡底色（如 L=0.96），结合 surface_tint 动态拉低明度并提升
+ * 柔和色度，使设置中心、应用启动器、日历与顶栏在浅色模式下均呈现清透分明的
+ * 壁纸同色系浅调（绿->浅青绿、蓝->浅天蓝、粉->浅樱粉、暖黄->浅奶油杏），
+ * 并以 WCAG 4.5:1 针对最深一级常规表面校核深色文字确保清晰易读。
+ */
 static void fill_light_surfaces(struct ms_rgb seed0, double tint,
 				struct ms_palette *p)
 {
-	const struct ms_rgb s0 = { 251, 252, 255 };
-	const struct ms_rgb s1 = { 244, 246, 252 };
-	const struct ms_rgb s2 = { 237, 240, 248 };
-	const struct ms_rgb s3 = { 228, 232, 243 };
-	const struct ms_rgb s4 = { 218, 223, 236 };
-	const struct ms_rgb fg0 = { 24, 27, 34 };
-	const struct ms_rgb fg1 = { 68, 74, 88 };
-	const struct ms_rgb ol0 = { 114, 120, 136 };
-	const struct ms_rgb ol1 = { 194, 199, 214 };
+	struct ms_hsl sh = rgb_to_hsl(seed0);
+	double s_scale = sh.s < 0.08 ? sh.s / 0.08 : 1.0;
+	double base_s = clamp01(0.30 + tint * 1.45) * s_scale;
+	double hi_s = clamp01(base_s * 1.12);
+	double l_drop = tint * 0.11;
+	struct ms_rgb fg0;
+	struct ms_rgb fg1;
 
-	p->surface = rgb_mix(s0, seed0, tint * 0.45);
-	p->surface_container_low = rgb_mix(s1, seed0, tint * 0.65);
-	p->surface_container = rgb_mix(s2, seed0, tint * 0.85);
-	p->surface_container_high = rgb_mix(s3, seed0, tint * 1.05);
-	p->surface_container_highest = rgb_mix(s4, seed0, tint * 1.22);
+	if (base_s > 0.78)
+		base_s = 0.78;
+	if (hi_s > 0.84)
+		hi_s = 0.84;
+	if (l_drop > 0.05)
+		l_drop = 0.05;
 
-	p->on_surface = ensure_contrast(p->surface_container,
-					rgb_mix(fg0, seed0, 0.06),
+	p->surface = hsl_to_rgb(sh.h, base_s * 0.80, 0.922 - l_drop);
+	p->surface_container_low = hsl_to_rgb(sh.h, base_s * 0.88,
+					      0.888 - l_drop);
+	p->surface_container = hsl_to_rgb(sh.h, base_s * 0.96, 0.854 - l_drop);
+	p->surface_container_high = hsl_to_rgb(sh.h, hi_s, 0.812 - l_drop);
+	p->surface_container_highest = hsl_to_rgb(sh.h, hi_s, 0.768 - l_drop);
+
+	fg0 = hsl_to_rgb(sh.h, clamp01(base_s * 0.55), 0.12);
+	fg1 = hsl_to_rgb(sh.h, clamp01(base_s * 0.48), 0.25);
+	p->on_surface = ensure_contrast(p->surface_container_high, fg0,
 					MS_WCAG_MIN);
-	p->on_surface_variant = ensure_contrast(p->surface_container,
-						rgb_mix(fg1, seed0, 0.10),
+	p->on_surface_variant = ensure_contrast(p->surface_container_high, fg1,
 						MS_WCAG_MIN);
-	p->outline = rgb_mix(ol0, seed0, 0.12);
-	p->outline_variant = rgb_mix(ol1, seed0, 0.16);
+	p->outline = hsl_to_rgb(sh.h, clamp01(base_s * 0.52), 0.40);
+	p->outline_variant = hsl_to_rgb(sh.h, clamp01(base_s * 0.52), 0.65);
 	p->glass_highlight = (struct ms_rgb){ 255, 255, 255 };
 
 	p->error = (struct ms_rgb){ 186, 26, 26 };

@@ -25,12 +25,18 @@
 #include "icon_watch.h"
 #include "shell_ipc.h"
 
-#define IW_WORKERS		2		/* 并发图标分析渲染线程数 */
+#define IW_WORKERS		1		/* 后台低开销图标渲染线程数 */
 #define IW_DEBOUNCE_MS		180		/* 目录变更防抖窗口(ms) */
 #define IW_VERIFIED_FILE	"icon-verified.ini"
-#define IW_VERIFIED_VER		1		/* 持久化表版本号，变更重扫 */
+#define IW_VERIFIED_VER		2		/* 持久化表版本号，变更重扫 */
 
 /* ---------- 0. 持久化图标核验状态表 (icon-verified.ini) ---------- */
+
+static bool cfg_uses_palette(const struct ms_config *cfg)
+{
+	return cfg && (cfg->icon_style == MS_ICON_STYLE_MATERIAL ||
+		       cfg->icon_plate == MS_PLATE_MATERIAL);
+}
 
 static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
 {
@@ -44,7 +50,7 @@ static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
 	return h;
 }
 
-/* 计算影响成品像素的配置指纹（仅 MS_PLATE_MATERIAL 模式下混入动态色板） */
+/* 计算影响成品像素的配置指纹（单色风格或 Material 底盘时混入动态色板） */
 static void compute_cfg_sig(const struct ms_config *cfg,
 			    const struct ms_palette *pal,
 			    char *out, size_t cap)
@@ -59,16 +65,20 @@ static void compute_cfg_sig(const struct ms_config *cfg,
 		return;
 	sz = cfg->icon_out_size > 0 ? cfg->icon_out_size : MS_ICON_DEFAULT_SIZE;
 	h = fnv1a_mix(h, &sz, sizeof(sz));
+	h = fnv1a_mix(h, &cfg->icon_style, sizeof(cfg->icon_style));
 	h = fnv1a_mix(h, &cfg->icon_plate, sizeof(cfg->icon_plate));
-	if (cfg->icon_plate == MS_PLATE_MATERIAL) {
+	if (cfg_uses_palette(cfg)) {
 		h = fnv1a_mix(h, &pal->dark, sizeof(pal->dark));
 		h = fnv1a_mix(h, &pal->primary, sizeof(pal->primary));
 		h = fnv1a_mix(h, &pal->primary_container,
 			      sizeof(pal->primary_container));
+		h = fnv1a_mix(h, &pal->on_primary_container,
+			      sizeof(pal->on_primary_container));
 		h = fnv1a_mix(h, &pal->surface_container_high,
 			      sizeof(pal->surface_container_high));
 	}
-	snprintf(out, cap, "%d|%d|%016" PRIx64, sz, (int)cfg->icon_plate, h);
+	snprintf(out, cap, "%d|%d|%d|%016" PRIx64,
+		 sz, (int)cfg->icon_style, (int)cfg->icon_plate, h);
 }
 
 /* 计算图标皮肤名、全部应用目录与输出目录 mtime 的综合环境指纹，支持快速跳过 */
@@ -374,12 +384,15 @@ bool ms_icon_verified_compute_sig(const struct ms_app_icon_entry *e,
 	}
 	sz = cfg->icon_out_size > 0 ? cfg->icon_out_size : MS_ICON_DEFAULT_SIZE;
 	h = fnv1a_mix(h, &sz, sizeof(sz));
+	h = fnv1a_mix(h, &cfg->icon_style, sizeof(cfg->icon_style));
 	h = fnv1a_mix(h, &cfg->icon_plate, sizeof(cfg->icon_plate));
-	if (cfg->icon_plate == MS_PLATE_MATERIAL) {
+	if (cfg_uses_palette(cfg)) {
 		h = fnv1a_mix(h, &pal->dark, sizeof(pal->dark));
 		h = fnv1a_mix(h, &pal->primary, sizeof(pal->primary));
 		h = fnv1a_mix(h, &pal->primary_container,
 			      sizeof(pal->primary_container));
+		h = fnv1a_mix(h, &pal->on_primary_container,
+			      sizeof(pal->on_primary_container));
 		h = fnv1a_mix(h, &pal->surface_container_high,
 			      sizeof(pal->surface_container_high));
 	}
@@ -883,11 +896,20 @@ static bool can_skip_full_scan(struct ms_icon_watcher *w, const char *env_sig,
 	return st.priority_pending == 0 && st.normal_pending == 0;
 }
 
-static void persist_all_verified_if_idle(struct ms_icon_watcher *w,
+static void sched_reset_normal_q(struct ms_icon_sched *s)
+{
+	g_mutex_lock(&s->lock);
+	g_queue_clear_full(s->normal_q, g_free);
+	g_hash_table_remove_all(s->in_normal);
+	g_mutex_unlock(&s->lock);
+}
+
+static bool persist_all_verified_if_idle(struct ms_icon_watcher *w,
 					 const char *env_sig,
 					 const char *cfg_sig)
 {
 	struct ms_icon_sched_stats st;
+	bool became_idle = false;
 
 	ms_icon_sched_stats(&w->sched, &st);
 	g_mutex_lock(&w->state_lock);
@@ -906,11 +928,13 @@ static void persist_all_verified_if_idle(struct ms_icon_watcher *w,
 		if (need_save) {
 			ms_icon_verified_save(&w->vstore);
 			w->vstore_dirty = false;
+			became_idle = true;
 		}
 	} else {
 		w->vstore.all_verified = false;
 	}
 	g_mutex_unlock(&w->state_lock);
+	return became_idle;
 }
 
 static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
@@ -923,6 +947,7 @@ static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
 	char env_sig[256];
 	char cfg_sig[64];
 	bool do_apply;
+	bool was_cfg_dirty;
 	bool want_hydrate_ui;
 	bool *hydrated = NULL;
 	int new_apps = 0;
@@ -932,6 +957,7 @@ static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
 	cfg = w->cfg;
 	pal = w->pal;
 	do_apply = w->auto_apply;
+	was_cfg_dirty = w->cfg_dirty;
 	want_hydrate_ui = w->cb != NULL && !w->ui_hydrated;
 	g_mutex_unlock(&w->state_lock);
 
@@ -978,10 +1004,15 @@ static void run_scan_and_enqueue(struct ms_icon_watcher *w, bool refill_normal,
 	snprintf(w->last_env_sig, sizeof(w->last_env_sig), "%s", env_sig);
 	g_mutex_unlock(&w->state_lock);
 
-	if (force_all)
+	if (force_all) {
 		ms_icon_sched_force_all(&w->sched, &list);
-	else
-		ms_icon_sched_sync(&w->sched, &list, refill_normal, &new_apps);
+	} else {
+		/* 配置/风格/配色变更时重置旧队列，全部未命中项立即重绘 */
+		if (was_cfg_dirty)
+			sched_reset_normal_q(&w->sched);
+		ms_icon_sched_sync(&w->sched, &list,
+				   refill_normal || was_cfg_dirty, &new_apps);
+	}
 
 	/* 设置页首次打开时，已锁定条目直接从磁盘状态回填，零像素解码秒开 */
 	if (want_hydrate_ui && hydrated) {
@@ -1069,8 +1100,9 @@ static gpointer watcher_worker_fn(gpointer data)
 				compute_env_sig(env_sig, sizeof(env_sig));
 				compute_cfg_sig(&cfg, &pal,
 						cfg_sig, sizeof(cfg_sig));
-				persist_all_verified_if_idle(w, env_sig,
-							     cfg_sig);
+				if (persist_all_verified_if_idle(w, env_sig,
+								 cfg_sig))
+					ms_shell_ipc_send("icons");
 				ms_trim_heap();
 				did_work = false;
 			}
@@ -1270,10 +1302,17 @@ void ms_icon_watcher_update_cfg(struct ms_icon_watcher *w,
 	g_mutex_lock(&w->state_lock);
 	changed = w->cfg.icon_out_size != cfg->icon_out_size ||
 		  w->cfg.icon_plate != cfg->icon_plate ||
-		  (cfg->icon_plate == MS_PLATE_MATERIAL &&
+		  w->cfg.icon_style != cfg->icon_style ||
+		  (cfg_uses_palette(cfg) &&
 		   (w->pal.dark != pal->dark ||
 		    memcmp(&w->pal.primary, &pal->primary,
-			   sizeof(pal->primary)) != 0));
+			   sizeof(pal->primary)) != 0 ||
+		    memcmp(&w->pal.primary_container,
+			   &pal->primary_container,
+			   sizeof(pal->primary_container)) != 0 ||
+		    memcmp(&w->pal.on_primary_container,
+			   &pal->on_primary_container,
+			   sizeof(pal->on_primary_container)) != 0));
 	interval_changed = w->interval_sec != new_sec;
 	w->cfg = *cfg;
 	w->pal = *pal;
@@ -1284,6 +1323,8 @@ void ms_icon_watcher_update_cfg(struct ms_icon_watcher *w,
 		g_atomic_int_inc(&w->refcnt);
 	}
 	g_mutex_unlock(&w->state_lock);
+	if (changed)
+		request_scan_async(w, 2);
 	if (interval_changed)
 		g_idle_add(on_reschedule_timer_idle, w);
 }

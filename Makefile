@@ -9,7 +9,7 @@ CC ?= gcc
 
 PKGS := gtk4 gtk4-layer-shell-0 gdk-pixbuf-2.0 gio-2.0 gio-unix-2.0 \
 	wayland-client epoxy gstreamer-1.0 gstreamer-app-1.0 \
-	gstreamer-video-1.0 liblz4 json-glib-1.0
+	gstreamer-video-1.0 liblz4 json-glib-1.0 libpng
 INC_DIR := include
 HDRS := $(wildcard $(INC_DIR)/*.h)
 GEN_DIR := build/gen
@@ -23,16 +23,19 @@ ICON_SVG := data/$(APP_ID).svg
 ICON_HDR := $(GEN_DIR)/app_icon_svg.h
 PROTO_HDRS := $(GAMMA_HDR) $(SHOT_HDR) $(ICON_HDR)
 
-CORE_SRCS := src/config.c src/i18n.c src/palette.c src/render.c src/icons.c \
+CORE_SRCS := src/config.c src/i18n.c src/palette.c src/bar_live.c \
+	src/render.c src/icons.c \
 	src/icon_watch.c src/niri_ws.c src/thumbs.c src/sys_ctrl.c \
 	src/default_apps.c src/shot_core.c src/dock_model.c src/shell_ipc.c \
 	src/keybinds.c src/panel_core.c src/win_key.c src/wall_lib.c \
-	src/we_pkg.c src/we_shader.c src/we_puppet.c src/we_particles.c
+	src/we_pkg.c src/we_shader.c src/we_puppet.c src/we_particles.c \
+	src/net_bt_core.c src/pkg_core.c
 UI_SRCS := src/theme_css.c src/preview.c src/icon_ui.c src/sys_ui.c \
 	src/default_apps_ui.c src/keybinds_ui.c src/dev_ui.c src/calendar.c \
-	src/launcher.c src/dock.c src/quick_panel.c src/shell_daemon.c \
+	src/launcher.c src/dock.c src/quick_panel.c src/right_panel.c \
+	src/m3_widgets.c src/net_bt_ui.c src/hub_ui.c src/shell_daemon.c \
 	src/screenshot.c src/we_video.c src/we_scene.c \
-	src/wall_daemon.c src/wall_ui.c src/app.c src/main.c
+	src/wall_daemon.c src/wall_fade.c src/wall_ui.c src/app.c src/main.c
 ALL_SRCS := $(CORE_SRCS) $(UI_SRCS)
 TEST_SRCS := $(CORE_SRCS) tests/test_core.c
 

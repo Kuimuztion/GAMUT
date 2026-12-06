@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "bar_live.h"
 #include "calendar.h"
 #include "dock.h"
 #include "i18n.h"
@@ -31,15 +32,18 @@
 #include "niri_ws.h"
 #include "quick_panel.h"
 #include "render.h"
+#include "right_panel.h"
 #include "shell_daemon.h"
 #include "shell_ipc.h"
 #include "sys_ctrl.h"
 #include "theme_css.h"
+#include "wall_fade.h"
 #include "wall_lib.h"
 
 #define SHELL_DAEMON_APP_ID	MS_APP_ID ".daemon"
-#define RELOAD_DEBOUNCE_MS	45U
+#define RELOAD_DEBOUNCE_MS	15U
 #define ICON_BOOT_DELAY_MS	1500U
+#define POPUP_RECLAIM_SEC	45U
 #define IPC_WAIT_US		50000
 
 /* 自管道写端 fd：信号处理函数仅通过 async-signal-safe write() 唤醒主循环 */
@@ -60,6 +64,8 @@ struct shell_daemon_state {
 	struct ms_cal_handle		*cal;
 	struct ms_launcher_handle	*launcher;
 	struct ms_panel_handle		*panel;
+	struct ms_rpanel_handle		*rpanel;
+	struct ms_bar_live		*bar_live;
 	struct ms_niri_ws_worker	*niri_ws;
 	struct ms_gamma_worker		*gamma;
 	struct ms_icon_watcher		*icon_w;
@@ -72,6 +78,7 @@ struct shell_daemon_state {
 	guint				sig_int;
 	guint				reload_id;
 	guint				icon_boot_id;
+	guint				reclaim_id;
 	guint				wall_rot_id;
 	bool				wall_rot_on;
 	int				wall_rot_min;
@@ -83,6 +90,100 @@ struct shell_daemon_state {
 	struct ms_palette		pal;
 };
 
+/*
+ * 空闲浮层回收：日历/启动器/右上浮层收起超过 45 秒后自动卸载控件与缓存，
+ * 并触发 ms_trim_heap() 归还堆页；左侧快捷面板因常驻剪贴板与通知监听不予卸载。
+ */
+static gboolean on_popup_reclaim_cb(gpointer data)
+{
+	struct shell_daemon_state *st = data;
+	bool still_open = false;
+	bool freed = false;
+
+	if (st->cleaned_up) {
+		st->reclaim_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	if (st->launcher) {
+		if (ms_launcher_daemon_visible(st->launcher)) {
+			still_open = true;
+		} else {
+			ms_launcher_detach(st->launcher);
+			st->launcher = NULL;
+			freed = true;
+		}
+	}
+	if (st->cal) {
+		if (ms_calendar_daemon_visible(st->cal)) {
+			still_open = true;
+		} else {
+			ms_calendar_detach(st->cal);
+			st->cal = NULL;
+			freed = true;
+		}
+	}
+	if (st->rpanel) {
+		if (ms_rpanel_daemon_visible(st->rpanel)) {
+			still_open = true;
+		} else {
+			ms_rpanel_detach(st->rpanel);
+			st->rpanel = NULL;
+			freed = true;
+		}
+	}
+	if (freed)
+		ms_trim_heap();
+	if (still_open)
+		return G_SOURCE_CONTINUE;
+	st->reclaim_id = 0;
+	return G_SOURCE_REMOVE;
+}
+
+static void schedule_popup_reclaim(struct shell_daemon_state *st)
+{
+	if (!st || st->cleaned_up)
+		return;
+	if (st->reclaim_id)
+		g_source_remove(st->reclaim_id);
+	st->reclaim_id = g_timeout_add_seconds(POPUP_RECLAIM_SEC,
+					       on_popup_reclaim_cb, st);
+}
+
+/*
+ * 按需懒挂载浮层（日历/启动器/右上快捷面板）：冷启动零多余控件与图标解码，
+ * 首次按键/点击呼出时瞬间构建并复用全局共享 CSS Provider。
+ */
+static struct ms_cal_handle *ensure_calendar(struct shell_daemon_state *st)
+{
+	if (!st->cal && st->app && !st->cleaned_up)
+		st->cal = ms_calendar_attach(st->app, &st->cfg, &st->pal);
+	schedule_popup_reclaim(st);
+	return st->cal;
+}
+
+static struct ms_launcher_handle *ensure_launcher(struct shell_daemon_state *st)
+{
+	if (!st->launcher && st->app && !st->cleaned_up)
+		st->launcher = ms_launcher_attach(st->app, &st->cfg, &st->pal);
+	schedule_popup_reclaim(st);
+	return st->launcher;
+}
+
+static struct ms_panel_handle *ensure_panel(struct shell_daemon_state *st)
+{
+	if (!st->panel && st->app && !st->cleaned_up)
+		st->panel = ms_panel_attach(st->app, &st->cfg, &st->pal);
+	return st->panel;
+}
+
+static struct ms_rpanel_handle *ensure_rpanel(struct shell_daemon_state *st)
+{
+	if (!st->rpanel && st->app && !st->cleaned_up)
+		st->rpanel = ms_rpanel_attach(st->app, &st->cfg, &st->pal);
+	schedule_popup_reclaim(st);
+	return st->rpanel;
+}
+
 /* 浮层互斥原则：弹出日历/启动器/快捷面板任一组件时先收起其余浮层防遮挡 */
 static void toggle_calendar(struct shell_daemon_state *st)
 {
@@ -90,7 +191,9 @@ static void toggle_calendar(struct shell_daemon_state *st)
 		ms_launcher_daemon_hide(st->launcher);
 	if (ms_panel_daemon_visible(st->panel))
 		ms_panel_daemon_hide(st->panel);
-	ms_calendar_daemon_toggle(st->cal);
+	if (ms_rpanel_daemon_visible(st->rpanel))
+		ms_rpanel_daemon_hide(st->rpanel);
+	ms_calendar_daemon_toggle(ensure_calendar(st));
 }
 
 static void toggle_launcher(struct shell_daemon_state *st)
@@ -99,7 +202,9 @@ static void toggle_launcher(struct shell_daemon_state *st)
 		ms_calendar_daemon_hide(st->cal);
 	if (ms_panel_daemon_visible(st->panel))
 		ms_panel_daemon_hide(st->panel);
-	ms_launcher_daemon_toggle(st->launcher);
+	if (ms_rpanel_daemon_visible(st->rpanel))
+		ms_rpanel_daemon_hide(st->rpanel);
+	ms_launcher_daemon_toggle(ensure_launcher(st));
 }
 
 static void toggle_panel(struct shell_daemon_state *st, enum ms_panel_tab tab)
@@ -108,7 +213,20 @@ static void toggle_panel(struct shell_daemon_state *st, enum ms_panel_tab tab)
 		ms_calendar_daemon_hide(st->cal);
 	if (ms_launcher_daemon_visible(st->launcher))
 		ms_launcher_daemon_hide(st->launcher);
-	ms_panel_daemon_toggle(st->panel, tab);
+	if (ms_rpanel_daemon_visible(st->rpanel))
+		ms_rpanel_daemon_hide(st->rpanel);
+	ms_panel_daemon_toggle(ensure_panel(st), tab);
+}
+
+static void toggle_rpanel(struct shell_daemon_state *st, enum ms_rpanel_tab tab)
+{
+	if (ms_calendar_daemon_visible(st->cal))
+		ms_calendar_daemon_hide(st->cal);
+	if (ms_launcher_daemon_visible(st->launcher))
+		ms_launcher_daemon_hide(st->launcher);
+	if (ms_panel_daemon_visible(st->panel))
+		ms_panel_daemon_hide(st->panel);
+	ms_rpanel_daemon_toggle(ensure_rpanel(st), tab);
 }
 
 /*
@@ -274,6 +392,8 @@ static gboolean apply_reload_cb(gpointer data)
 	ms_calendar_daemon_reload(st->cal, &st->cfg, &st->pal);
 	ms_launcher_daemon_reload(st->launcher, &st->cfg, &st->pal);
 	ms_panel_daemon_reload(st->panel, &st->cfg, &st->pal);
+	ms_rpanel_daemon_reload(st->rpanel, &st->cfg, &st->pal);
+	ms_bar_live_reload(st->bar_live, &st->cfg);
 	ms_sys_gamma_worker_reload(st->gamma);
 	ms_icon_watcher_update_cfg(st->icon_w, &st->cfg, &st->pal);
 	sync_wall_rotate_timer(st);
@@ -348,6 +468,18 @@ static const char *dispatch_ipc_cmd(struct shell_daemon_state *st,
 		toggle_panel(st, MS_PANEL_TAB_DEVICES);
 		return "ok\n";
 	}
+	if (strcmp(cmd, "rpanel:net") == 0) {
+		toggle_rpanel(st, MS_RPANEL_NET);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "rpanel:bt") == 0) {
+		toggle_rpanel(st, MS_RPANEL_BT);
+		return "ok\n";
+	}
+	if (strcmp(cmd, "rpanel:audio") == 0) {
+		toggle_rpanel(st, MS_RPANEL_AUDIO);
+		return "ok\n";
+	}
 	if (strcmp(cmd, "dock:toggle") == 0) {
 		ms_dock_toggle_visible(st->dock);
 		return "ok\n";
@@ -363,6 +495,12 @@ static const char *dispatch_ipc_cmd(struct shell_daemon_state *st,
 	if (strcmp(cmd, "icons") == 0) {
 		ms_icon_watcher_reload_verified(st->icon_w);
 		ms_dock_refresh_icons(st->dock);
+		if (st->launcher)
+			ms_launcher_refresh_icons(st->launcher);
+		return "ok\n";
+	}
+	if (strncmp(cmd, "wallfade:", 9) == 0 && cmd[9] != '\0') {
+		ms_wall_fade_daemon_start(st->app, cmd + 9);
 		return "ok\n";
 	}
 	if (strcmp(cmd, "wall:rotate") == 0) {
@@ -384,7 +522,7 @@ static gboolean on_ipc_incoming(GSocketService *svc,
 {
 	struct shell_daemon_state *st = data;
 	GSocket *sock;
-	char buf[64];
+	char buf[MS_PATH_MAX + 32];
 	gssize n;
 	const char *reply;
 
@@ -473,6 +611,10 @@ static void clear_signal_sources(struct shell_daemon_state *st)
 		g_source_remove(st->icon_boot_id);
 		st->icon_boot_id = 0;
 	}
+	if (st->reclaim_id) {
+		g_source_remove(st->reclaim_id);
+		st->reclaim_id = 0;
+	}
 	if (st->wall_rot_id) {
 		g_source_remove(st->wall_rot_id);
 		st->wall_rot_id = 0;
@@ -517,6 +659,8 @@ static void cleanup_daemon_state(struct shell_daemon_state *st)
 		g_clear_object(&st->ipc_svc);
 	}
 
+	ms_bar_live_stop(st->bar_live);
+	st->bar_live = NULL;
 	ms_icon_watcher_stop(st->icon_w);
 	st->icon_w = NULL;
 	ms_niri_ws_worker_stop(st->niri_ws);
@@ -524,6 +668,11 @@ static void cleanup_daemon_state(struct shell_daemon_state *st)
 	ms_sys_gamma_worker_stop(st->gamma);
 	st->gamma = NULL;
 
+	ms_wallpaper_set_transition_hook(NULL, NULL);
+	ms_wall_fade_daemon_cancel();
+
+	ms_rpanel_detach(st->rpanel);
+	st->rpanel = NULL;
 	ms_panel_detach(st->panel);
 	st->panel = NULL;
 	ms_launcher_detach(st->launcher);
@@ -549,6 +698,15 @@ static void cleanup_daemon_state(struct shell_daemon_state *st)
 	}
 }
 
+static void on_daemon_wall_transition(const char *path, void *ud)
+{
+	struct shell_daemon_state *st = ud;
+
+	if (!st || st->cleaned_up)
+		return;
+	ms_wall_fade_daemon_start(st->app, path);
+}
+
 static void on_daemon_activate(GtkApplication *app, gpointer data)
 {
 	struct shell_daemon_state *st = data;
@@ -564,10 +722,10 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 		GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
 	ms_theme_css_apply(st->css, &st->pal, st->cfg.font_family);
 
+	/* 常驻挂载 Dock 与快捷中心（保活剪贴板/通知监听），其余浮层按需懒建 */
 	st->dock = ms_dock_attach(app, &st->cfg, &st->pal);
-	st->cal = ms_calendar_attach(app, &st->cfg, &st->pal);
-	st->launcher = ms_launcher_attach(app, &st->cfg, &st->pal);
 	st->panel = ms_panel_attach(app, &st->cfg, &st->pal);
+	st->bar_live = ms_bar_live_start(&st->cfg);
 	st->niri_ws = ms_niri_ws_worker_start();
 	st->gamma = ms_sys_gamma_worker_start();
 	st->icon_boot_id = g_timeout_add(ICON_BOOT_DELAY_MS,
@@ -577,10 +735,17 @@ static void on_daemon_activate(GtkApplication *app, gpointer data)
 	    (st->cfg.module_flags & MS_MOD_APPLY_WALL) &&
 	    !ms_wall_daemon_is_running())
 		ms_wall_daemon_apply_live(&st->cfg);
+	else if (st->cfg.wall_kind == MS_WALL_STATIC &&
+		 st->cfg.wallpaper[0] != '\0' &&
+		 (st->cfg.module_flags & MS_MOD_APPLY_WALL) &&
+		 g_file_test(st->cfg.wallpaper, G_FILE_TEST_IS_REGULAR))
+		ms_wallpaper_apply_desktop(st->cfg.wallpaper);
 	sync_wall_rotate_timer(st);
 
 	start_ipc_server(st);
 	save_daemon_pid(st);
+	ms_wallpaper_set_transition_hook(on_daemon_wall_transition, st);
+	ms_trim_heap();
 	setup_rt_panel_signals(st);
 	st->cfg_mon = ms_theme_watch_settings(on_cfg_changed, st);
 	st->sig_usr1 = g_unix_signal_add(SIGUSR1, on_sig_usr1, st);
